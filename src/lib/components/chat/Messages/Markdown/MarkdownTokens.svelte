@@ -42,6 +42,12 @@
 		return 'h' + depth;
 	};
 
+	const hasTypedDetailsLabel = (type: string | undefined) =>
+		type === 'reasoning' || type === 'code_interpreter' || type === 'tool_calls';
+
+	const detailsSummary = (summary: string) =>
+		(unescapeHtml(DOMPurify.sanitize(summary, { ALLOWED_TAGS: [], ALLOWED_ATTR: [] })) ?? '').trim();
+
 	const exportTableToCSVHandler = (token, tokenIdx = 0) => {
 		console.log('Exporting table to CSV');
 
@@ -322,8 +328,10 @@
 			</ul>
 		{/if}
 	{:else if token.type === 'details'}
+		{@const summary = detailsSummary(token.summary)}
+		{#if summary || token.text.trim() || hasTypedDetailsLabel(token.attributes?.type)}
 		<Collapsible
-			title={token.summary}
+			title={summary || $i18n.t('More')}
 			open={$settings?.expandDetails ?? false}
 			attributes={token?.attributes}
 			className="w-full space-y-1"
@@ -342,6 +350,7 @@
 				/>
 			</div>
 		</Collapsible>
+		{/if}
 	{:else if token.type === 'html'}
 		{@const html = DOMPurify.sanitize(token.text)}
 		{#if html && html.includes('<video')}

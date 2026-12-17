@@ -38,13 +38,14 @@
 	import Check from '$lib/components/icons/Check.svelte';
 	import XMark from '$lib/components/icons/XMark.svelte';
 	import Document from '$lib/components/icons/Document.svelte';
+	import { formatChatDay } from '$lib/utils/chatCalendar.js';
 
 	export let className = '';
 
 	export let id;
 	export let title;
 	export let updatedAt = null;
-	$: age = updatedAt ? new Intl.RelativeTimeFormat($i18n.resolvedLanguage || $i18n.language, { numeric: 'auto' }).format(Math.min(0, Math.floor((updatedAt * 1000 - Date.now()) / 86400000)), 'day') : '';
+	$: age = formatChatDay(updatedAt, $i18n.resolvedLanguage || $i18n.language);
 
 	export let selected = false;
 	export let shiftKey = false;
@@ -296,7 +297,9 @@
 			on:focus={(e) => {}}
 			draggable="false"
 		>
-			<div class=" flex self-center flex-1 w-full">
+			<div class="flex self-center flex-1 min-w-0 items-center gap-1 {shiftKey && mouseOver
+				? 'pe-14'
+				: 'pe-7'}">
 				<div dir="auto" class="min-w-0 flex-1 truncate text-left">{title}</div>
 				{#if age}<time class="shrink-0 text-[10px] text-gray-500">{age}</time>{/if}
 			</div>
@@ -305,17 +308,10 @@
 
 	<!-- svelte-ignore a11y-no-static-element-interactions -->
 	<div
-		class="
-        {id === $chatId || confirmEdit
-			? 'from-gray-200 dark:from-gray-900'
-			: selected
-				? 'from-gray-100 dark:from-gray-950'
-				: 'invisible group-hover:visible from-gray-100 dark:from-gray-950'}
-            absolute {className === 'pr-2'
-			? 'right-[8px]'
-			: 'right-0'}  top-[4px] py-1 pr-0.5 mr-1.5 pl-5 bg-linear-to-l from-80%
-
-              to-transparent"
+		class="{id === $chatId || confirmEdit || selected
+			? ''
+			: 'opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto'}
+			absolute {className === 'pr-2' ? 'end-2' : 'end-0'} top-[4px] py-1 pe-0.5 me-1.5"
 		on:mouseenter={(e) => {
 			mouseOver = true;
 		}}

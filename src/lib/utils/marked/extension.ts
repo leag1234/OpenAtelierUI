@@ -28,8 +28,8 @@ function parseAttributes(tag: string): { [key: string]: string } {
 
 function detailsTokenizer(src: string) {
 	// Updated regex to capture attributes inside <details>
-	const detailsRegex = /^<details(\s+[^>]*)?>\n/;
-	const summaryRegex = /^<summary>(.*?)<\/summary>\n/;
+	const detailsRegex = /^<details(?:[ \t\r\n]+[^>]*)?>[ \t\r\n]*/;
+	const summaryRegex = /^<summary(?:[ \t\r\n]+[^>]*)?>([\s\S]*?)<\/summary\s*>/;
 
 	const detailsMatch = detailsRegex.exec(src);
 	if (detailsMatch) {
@@ -60,7 +60,7 @@ function detailsTokenizer(src: string) {
 }
 
 function detailsStart(src: string) {
-	return src.match(/^<details>/) ? 0 : -1;
+	return src.search(/(?:^|\n)(?=<details(?:\s|>))/);
 }
 
 function detailsRenderer(token: any) {

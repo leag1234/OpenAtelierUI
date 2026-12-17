@@ -790,7 +790,6 @@
 		aria-hidden={!$showSidebar}
 		inert={!$showSidebar}
 	>
-		<PinnedMenuItems />
 		<div class="px-1.5 flex justify-between space-x-1 text-gray-600 dark:text-gray-400">
 			<button
 				bind:this={closeNavigationButton}
@@ -943,6 +942,8 @@
 				showClearButton={true}
 			/>
 		</div>
+
+		<PinnedMenuItems />
 
 		<div
 			class="relative flex flex-col flex-1 overflow-y-auto overflow-x-hidden {$temporaryChatEnabled
