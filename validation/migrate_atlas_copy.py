@@ -231,11 +231,14 @@ def _trim_stage(stage_path, expected_schema, notes_map):
         if before_counts.get("note", 0) != len(notes_map):
             raise Refusal("stage_note_count_mismatch")
         db.execute("BEGIN IMMEDIATE")
+        before_violations = sorted(db.execute("PRAGMA foreign_key_check").fetchall())
         db.execute('DELETE FROM "pinned_note"')
         db.execute('DELETE FROM "note"')
         if db.execute('SELECT COUNT(*) FROM "note"').fetchone()[0] or db.execute('SELECT COUNT(*) FROM "pinned_note"').fetchone()[0]:
             raise Refusal("stage_trim_failed")
-        if db.execute("PRAGMA foreign_key_check").fetchall():
+        # Staging must preserve every existing unrelated relationship violation.
+        # The core importer decides whether those source rows can be archived.
+        if sorted(db.execute("PRAGMA foreign_key_check").fetchall()) != before_violations:
             raise Refusal("stage_foreign_key_check_failed")
         after_counts = {table: db.execute('SELECT COUNT(*) FROM "' + table.replace('"', '""') + '"').fetchone()[0] for table in tables}
         for table in tables:

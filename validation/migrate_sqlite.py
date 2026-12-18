@@ -1299,6 +1299,36 @@ def _exclude_chat(report: dict, chat_id, code: str, count: int = 1) -> None:
     )
 
 
+def _validate_source_foreign_keys(connection: sqlite3.Connection, report: dict, *, archive_unsupported_domains: bool) -> None:
+    """Account for dangling source joins without admitting them into the target."""
+    archive_only = KNOWN_TABLES - APP_TABLES - MARKER_TABLES - {
+        "config", "function_history", "access_grant", "group", "group_member",
+        "tool_history", "model_history", "note", "pinned_note", "chat_file",
+    }
+    blocker_codes = {item["code"] for item in report["blockers"] if not item["fatal"]}
+    excluded = _excluded_chat_ids(report)
+    counts = {}
+    for table, rowid, parent, constraint in connection.execute("PRAGMA foreign_key_check"):
+        archived = archive_unsupported_domains and (
+            table in archive_only and "unsupported_nonempty_domain_" + table in blocker_codes
+        )
+        if archive_unsupported_domains and table in {"chat_file", "chat_message"} and rowid is not None:
+            if "chat_id" in _columns(connection, table):
+                row = connection.execute(f'SELECT chat_id FROM "{table}" WHERE rowid=?', (rowid,)).fetchone()
+                archived = row is not None and row[0] in excluded
+        key = (table, parent, constraint, archived)
+        counts[key] = counts.get(key, 0) + 1
+    for (table, parent, constraint, archived), count in sorted(counts.items()):
+        _block(
+            report,
+            "source_foreign_key_archived_only" if archived else "source_foreign_key_invalid",
+            count,
+            fatal=not archived,
+            detail="Dangling relationship retained only in the exact source archive." if archived else "Dangling relationship cannot be safely excluded from the target.",
+            diagnostic={"table": table, "parent": parent, "constraint": str(constraint)},
+        )
+
+
 def _api_key_config_is_eligible(connection: sqlite3.Connection) -> bool:
     if "config" not in _tables(connection):
         return False
@@ -3283,6 +3313,7 @@ def _inspect_source(
             archive_unsupported=archive_unsupported_domains,
         )
         object_access = _validate_object_domains(connection, report, user_ids, set(group_memberships))
+        _validate_source_foreign_keys(connection, report, archive_unsupported_domains=archive_unsupported_domains)
         for table in COPYABLE_TABLES & set(tables):
             if "id" not in _columns(connection, table):
                 continue

@@ -241,6 +241,77 @@ class AtlasCopyCoordinatorTests(unittest.TestCase):
         self.assertEqual(result["upload_limit_bytes"], coordinator.core.MAX_UPLOAD_BYTES)
         self.assertEqual(hashlib.sha256(upload.read_bytes()).hexdigest(), hashlib.sha256(payload).hexdigest())
 
+    def test_existing_archived_foreign_key_violation_allows_only_explicit_partial_copy(self):
+        with sqlite3.connect(self.source) as db:
+            db.execute('CREATE UNIQUE INDEX chat_pk_fixture ON chat(id)')
+            db.execute('CREATE TABLE shared_chat(id TEXT PRIMARY KEY,chat_id TEXT REFERENCES chat(id) ON DELETE CASCADE)')
+            db.execute("INSERT INTO shared_chat VALUES('retained-share','deleted-chat')")
+            original_violations = db.execute('PRAGMA foreign_key_check').fetchall()
+        original = self.source.read_bytes()
+        preview = self._run('preview', 'dangling-preview')
+        self.assertTrue(preview['ok'], preview)
+        refused = self._run('convert', 'dangling-refuse')
+        self.assertEqual(refused['reason'], 'partial_copy_requires_explicit_opt_in')
+        self.assertFalse((self.root / 'dangling-refuse-target').exists())
+        result = self._run('convert', 'dangling-copy', allow_partial_copy=True)
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(result['status'], 'converted_partial_copy_only')
+        self.assertFalse(result['cutover'])
+        workspace = self.root / 'dangling-copy-workspace'
+        report = json.loads((workspace / 'core-convert.json').read_text())
+        self.assertIn({'code': 'source_foreign_key_archived_only', 'count': 1, 'fatal': False,
+                       'detail': 'Dangling relationship retained only in the exact source archive.',
+                       'diagnostic': {'table': 'shared_chat', 'parent': 'chat', 'constraint': '0'}}, report['blockers'])
+        archive = Path(report['archive']['path']) / 'source.sqlite'
+        self.assertEqual(archive.read_bytes(), original)
+        self.assertEqual(self.source.read_bytes(), original)
+        with sqlite3.connect(workspace / 'core-staging.sqlite') as stage:
+            self.assertEqual(stage.execute('PRAGMA foreign_key_check').fetchall(), original_violations)
+        target = self.root / 'dangling-copy-target' / 'webui.db'
+        with sqlite3.connect(target) as db:
+            self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(), [])
+            self.assertEqual(db.execute('PRAGMA integrity_check').fetchone(), ('ok',))
+            self.assertEqual(db.execute('SELECT id FROM chat').fetchall(), [('c1',)])
+        self.assertEqual(len(self._note_rows(target)), 2)
+
+    def test_existing_active_foreign_key_violation_is_fatal(self):
+        with sqlite3.connect(self.source) as db:
+            db.execute('CREATE UNIQUE INDEX user_pk_fixture ON user(id)')
+            db.execute('ALTER TABLE chat RENAME TO chat_original')
+            columns = db.execute('PRAGMA table_info(chat_original)').fetchall()
+            declarations = ','.join('"' + row[1] + '" ' + row[2] for row in columns)
+            db.execute(f'CREATE TABLE chat({declarations}, FOREIGN KEY(user_id) REFERENCES user(id))')
+            db.execute('INSERT INTO chat SELECT * FROM chat_original')
+            db.execute('DROP TABLE chat_original')
+            db.execute("UPDATE chat SET user_id='deleted-user'")
+        before = self.source.read_bytes()
+        result = self._run('convert', 'active-dangling', allow_partial_copy=True)
+        self.assertFalse(result['ok'], result)
+        self.assertEqual(result['reason'], 'fatal_core_input')
+        report = json.loads((self.root / 'active-dangling-workspace' / 'core-preview.json').read_text())
+        self.assertTrue(any(item['code'] == 'source_foreign_key_invalid' and item['fatal'] for item in report['blockers']))
+        self.assertFalse((self.root / 'active-dangling-target').exists())
+        self.assertEqual(self.source.read_bytes(), before)
+
+    def test_existing_dangling_chat_file_excludes_affected_chat(self):
+        with sqlite3.connect(self.source) as db:
+            add_chat_copy(db, 'c2')
+            db.execute('CREATE UNIQUE INDEX chat_pk_fixture ON chat(id)')
+            db.execute('CREATE UNIQUE INDEX file_pk_fixture ON file(id)')
+            db.execute('CREATE TABLE chat_file(id TEXT PRIMARY KEY,user_id TEXT NOT NULL,chat_id TEXT NOT NULL REFERENCES chat(id),file_id TEXT NOT NULL REFERENCES file(id),message_id TEXT,created_at BIGINT NOT NULL,updated_at BIGINT NOT NULL)')
+            db.execute("INSERT INTO chat_file VALUES('bad-link','u1','c1','deleted-file','q',10,11)")
+        before = self.source.read_bytes()
+        result = self._run('convert', 'dangling-link', allow_partial_copy=True)
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(result['excluded_chats'], [{'chat_id': 'c1', 'code': 'private_chat_file_reference_invalid_or_ambiguous', 'count': 1}])
+        report = json.loads((self.root / 'dangling-link-workspace' / 'core-convert.json').read_text())
+        self.assertTrue(any(item['code'] == 'source_foreign_key_archived_only' and item['diagnostic']['table'] == 'chat_file' for item in report['blockers']))
+        with sqlite3.connect(self.root / 'dangling-link-target' / 'webui.db') as db:
+            self.assertEqual(db.execute('SELECT id FROM chat').fetchall(), [('c2',)])
+            self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(), [])
+        self.assertEqual((Path(report['archive']['path']) / 'source.sqlite').read_bytes(), before)
+        self.assertEqual(self.source.read_bytes(), before)
+
     def test_explicit_partial_copy_quarantines_only_chat_local_anomalies(self):
         db = sqlite3.connect(self.source)
         for chat_id in ("c2", "c3", "c4"):
