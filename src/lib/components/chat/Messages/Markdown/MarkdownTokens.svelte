@@ -329,7 +329,7 @@
 		{/if}
 	{:else if token.type === 'details'}
 		{@const summary = detailsSummary(token.summary)}
-		{#if summary || token.text.trim() || hasTypedDetailsLabel(token.attributes?.type)}
+		{#if token.text.trim() || hasTypedDetailsLabel(token.attributes?.type)}
 		<Collapsible
 			title={summary || $i18n.t('More')}
 			open={$settings?.expandDetails ?? false}
