@@ -54,6 +54,7 @@
 		result?: string;
 		files?: string;
 		done?: string;
+		duration?: string | number;
 		id?: string;
 		name?: string;
 	} | null = null;
@@ -65,6 +66,11 @@
 	export let hide = false;
 
 	const collapsibleId = uuidv4();
+
+	$: reasoningDuration =
+		attributes?.duration != null && String(attributes.duration).trim() !== ''
+			? Number(attributes.duration)
+			: NaN;
 
 	function parseJSONString(str: unknown): any {
 		try {
@@ -118,14 +124,16 @@
 
 				<div class="">
 					{#if attributes?.type === 'reasoning'}
-						{#if attributes?.done === 'true' && attributes?.duration}
-							{#if attributes.duration < 60}
-								{$i18n.t('Thought for {{DURATION}} seconds', {
-									DURATION: attributes.duration
+						{#if attributes?.done === 'true' && Number.isFinite(reasoningDuration) && reasoningDuration >= 0}
+							{#if reasoningDuration < 1}
+								{$i18n.t('Thought for less than a second')}
+							{:else if reasoningDuration < 60}
+								{$i18n.t(reasoningDuration === 1 ? 'Thought for {{DURATION}} second' : 'Thought for {{DURATION}} seconds', {
+									DURATION: reasoningDuration
 								})}
 							{:else}
 								{$i18n.t('Thought for {{DURATION}}', {
-									DURATION: dayjs.duration(attributes.duration, 'seconds').humanize()
+									DURATION: dayjs.duration(reasoningDuration, 'seconds').humanize()
 								})}
 							{/if}
 						{:else}
