@@ -1526,7 +1526,7 @@
 											</span>
 											<svelte:fragment slot="content">
 												<DropdownMenu.Content
-													class="w-full max-w-[220px] rounded-xl border border-gray-200/70 bg-white p-1 text-gray-700 shadow-lg dark:border-gray-700/60 dark:bg-gray-850 dark:text-gray-200"
+													class="z-50 w-full max-w-[220px] rounded-xl border border-gray-200/70 bg-white p-1 text-gray-700 shadow-lg dark:border-gray-700/60 dark:bg-gray-850 dark:text-gray-200"
 													sideOffset={8}
 													side="top"
 													align="center"
