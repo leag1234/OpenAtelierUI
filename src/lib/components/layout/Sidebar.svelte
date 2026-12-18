@@ -1240,14 +1240,14 @@
 								showDropdown = !showDropdown;
 							}}
 						>
-							<div class=" self-center mr-3">
+							<div class="self-center mr-3 shrink-0">
 								<img
 									src={$user?.profile_image_url}
 									class=" max-w-[30px] object-cover rounded-full"
 									alt="User profile"
 								/>
 							</div>
-							<div class=" self-center font-medium">{$user?.name}</div>
+							<div class="self-center min-w-0 flex-1 truncate text-left font-medium">{$user?.name}</div>
 						</button>
 					</UserMenu>
 				{/if}

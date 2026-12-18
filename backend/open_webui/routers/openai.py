@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict
 from starlette.background import BackgroundTask
 
 from open_webui.models.models import Models
+from open_webui.models.chats import Chats
 from open_webui.config import (
     CACHE_DIR,
 )
@@ -52,6 +53,8 @@ from open_webui.utils.openai_static_headers import (
     configured_static_headers,
     merge_static_headers,
 )
+from open_webui.utils.conversation_headers import forward_conversation_header
+from open_webui.socket.main import socket_session_belongs_to_user
 
 
 log = logging.getLogger(__name__)
@@ -1015,7 +1018,7 @@ async def generate_chat_completion(
             method="POST",
             url=f"{url}/chat/completions",
             data=payload,
-            headers=merge_static_headers({
+            headers=forward_conversation_header(merge_static_headers({
                 "Authorization": f"Bearer {key}",
                 "Content-Type": "application/json",
                 **(
@@ -1036,7 +1039,11 @@ async def generate_chat_completion(
                     if ENABLE_FORWARD_USER_INFO_HEADERS
                     else {}
                 ),
-            }, api_config.get("headers")),
+            }, api_config.get("headers")), metadata, user.id,
+                ENABLE_FORWARD_USER_INFO_HEADERS,
+                Chats.get_chat_by_id_and_user_id,
+                socket_session_belongs_to_user,
+            ),
         )
 
         if r.status >= 400 and provider_error_compat_enabled():
