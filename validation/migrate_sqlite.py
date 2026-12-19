@@ -4011,6 +4011,7 @@ def convert(
     include_function_history: bool = False,
     archive_unsupported_domains: bool = False,
     failpoint: Callable[[str], None] | None = None,
+    finalize_target_rows: Callable[[sqlite3.Connection], None] | None = None,
 ) -> dict:
     started = time.perf_counter()
     report, upload_rows, object_access, group_memberships, private_chat_overrides, named_tool_config_data, api_key_overrides, openai_settings = _inspect_source(
@@ -4095,6 +4096,8 @@ def convert(
                 archive_unsupported_domains=archive_unsupported_domains,
                 excluded_chat_ids=_excluded_chat_ids(report),
             )
+            if finalize_target_rows is not None:
+                finalize_target_rows(target_connection)
             if failpoint:
                 failpoint("after_rows_before_commit")
             target_connection.commit()
@@ -4272,7 +4275,7 @@ def convert(
         except MigrationError:
             pass
         if isinstance(error, MigrationError):
-            error.report = {**report, **failure, "failed_attempt_dir": str(attempt)}
+            error.report = {**report, **error.report, **failure, "target_created": False, "cutover_eligible": False, "failed_attempt_dir": str(attempt)}
             raise
         raise MigrationError("conversion_failed", "conversion failed; incomplete attempt retained for inspection", {**report, **failure, "failed_attempt_dir": str(attempt)}) from error
 

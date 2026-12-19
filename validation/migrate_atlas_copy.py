@@ -207,7 +207,7 @@ def _note_snapshot(source_path):
             rows = notes._read_notes(db, db)
             notes._apply_pins(db, rows)
         except notes.Refusal as error:
-            raise Refusal(error.code) from None
+            raise Refusal(error.code, **error.details) from None
         incoming = [table for (table,) in db.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
             if table not in ("note", "pinned_note") and any(
@@ -262,24 +262,28 @@ def _write_private(path, value):
         stream.write(encoded); stream.flush(); os.fsync(stream.fileno())
 
 
+def _verify_note_rows(db, expected):
+    exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='openatelier_private_note'").fetchone()
+    if not expected:
+        if exists and db.execute("SELECT 1 FROM openatelier_private_note LIMIT 1").fetchone():
+            raise Refusal("notes_readback_mismatch")
+        return
+    rows = db.execute(
+        "SELECT id,user_id,title,data,meta,created_at,updated_at,is_pinned FROM openatelier_private_note ORDER BY id"
+    ).fetchall()
+    actual = {row[0]: tuple(row[1:]) for row in rows}
+    wanted = {key: tuple(row[k] for k in ("user_id", "title", "data", "meta", "created_at", "updated_at", "is_pinned"))
+              for key, row in expected.items()}
+    if actual != wanted:
+        raise Refusal("notes_readback_mismatch")
+
+
 def _verify_notes(target_path, expected):
     db = _readonly(target_path)
     try:
         if db.execute("PRAGMA integrity_check").fetchone() != ("ok",):
             raise Refusal("merged_target_corrupt")
-        exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='openatelier_private_note'").fetchone()
-        if not expected:
-            if exists and db.execute("SELECT 1 FROM openatelier_private_note LIMIT 1").fetchone():
-                raise Refusal("notes_readback_mismatch")
-            return
-        rows = db.execute(
-            "SELECT id,user_id,title,data,meta,created_at,updated_at,is_pinned FROM openatelier_private_note ORDER BY id"
-        ).fetchall()
-        actual = {row[0]: tuple(row[1:]) for row in rows}
-        wanted = {key: tuple(row[k] for k in ("user_id", "title", "data", "meta", "created_at", "updated_at", "is_pinned"))
-                  for key, row in expected.items()}
-        if actual != wanted:
-            raise Refusal("notes_readback_mismatch")
+        _verify_note_rows(db, expected)
     except sqlite3.Error:
         raise Refusal("notes_readback_mismatch") from None
     finally:
@@ -359,6 +363,7 @@ def run(mode, source_db, uploads_root, template_path, workspace_dir, target_dir=
             }),
             "excluded_chats": core_report.get("excluded_chats", []),
             "recovered_chat_graphs": core_report.get("recovered_chat_graphs", []),
+            "recovered_chat_graph_count": len(core_report.get("recovered_chat_graphs", [])),
             "omitted_attachments": core_report.get("omitted_attachments", []),
             "omitted_attachment_count": len(core_report.get("omitted_attachments", [])),
             "archived_orphan_chat_file_links": core_report.get("archived_orphan_chat_file_links", []),
@@ -375,22 +380,33 @@ def run(mode, source_db, uploads_root, template_path, workspace_dir, target_dir=
         if mode == "convert" and core_report.get("blockers") and not allow_partial_copy:
             raise Refusal("partial_copy_requires_explicit_opt_in")
         if mode == "convert":
+            def finalize_notes(target_db):
+                # The coordinator already validated and copied the original source.
+                # Recheck the exact owners against the fresh target in this transaction.
+                source_db = _readonly(full_source)
+                try:
+                    for owner_id in {row["user_id"] for row in notes_map.values()}:
+                        notes._target_owner_matches(source_db, target_db, owner_id)
+                    notes.insert_validated_notes(target_db, notes_map)
+                    _verify_note_rows(target_db, notes_map)
+                except (notes.Refusal, Refusal) as error:
+                    raise core.MigrationError(error.code, "coordinated private note insertion refused", error.details) from None
+                finally:
+                    source_db.close()
+
             core_report = core.convert(stage, full_uploads, template_copy, target,
                                       runtime_data_root=runtime_data_root,
                                       include_history_sidecar=include_history_sidecar,
+                                      finalize_target_rows=finalize_notes if notes_map else None,
                                       archive_unsupported_domains=True, **flags)
             _promote_full_source_archive(core_report, full_source, source_hash)
             app_db = target / "webui.db"
             if notes_map:
-                merged = target / ".webui-notes-merged.db"
-                note_report = notes.run("convert", full_source, app_db, merged)
-                if not note_report.get("cutover") is False:
-                    raise Refusal("notes_merge_failed")
-                _verify_notes(merged, notes_map)
-                _verify_notes(app_db, {})
-                os.replace(merged, app_db)
                 _verify_notes(app_db, notes_map)
-                _write_private(workspace / "private-notes-convert.json", note_report)
+                _write_private(workspace / "private-notes-convert.json", {"ok": True, "mode": "convert",
+                    "note_count": note_count, "pinned_note_count": pin_count, "cutover": False,
+                    "source_sha256": source_hash, "output_sha256": core._digest(app_db),
+                    "target_transaction": "core_conversion", "readback_exact": True})
             _write_private(workspace / "core-convert.json", core_report)
             summary["core_metrics"] = core_report["metrics"]
             summary.update(status="converted_copy_only", target_created=True,

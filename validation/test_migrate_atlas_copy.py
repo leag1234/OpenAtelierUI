@@ -600,6 +600,37 @@ class AtlasCopyCoordinatorTests(unittest.TestCase):
         self.assertEqual((self.source.read_bytes(), (self.uploads / "f1_synthetic.html").read_bytes(), self.template.read_bytes()),
                          (source_before, upload_before, template_before))
 
+    def test_large_coordinated_source_with_notes_uses_fresh_transaction(self):
+        with sqlite3.connect(self.source) as db:
+            # Grow only the freelist, leaving the known source schema and valid records intact.
+            db.execute('CREATE TABLE padding(value BLOB)')
+            db.execute('INSERT INTO padding VALUES(zeroblob(?))', (9*1024*1024,))
+            db.execute('DROP TABLE padding')
+        self.assertGreater(self.source.stat().st_size, coordinator.notes.MAX_DB)
+        before = self.source.read_bytes()
+        preview = self._run('preview', 'large-notes-preview')
+        self.assertTrue(preview['ok'], preview)
+        result = self._run('convert', 'large-notes-convert')
+        self.assertTrue(result['ok'], result)
+        target = self.root/'large-notes-convert-target'
+        self.assertEqual(len(self._note_rows(target/'webui.db')), 2)
+        self.assertEqual(self.source.read_bytes(), before)
+        receipt = json.loads((self.root/'large-notes-convert-workspace/private-notes-convert.json').read_text())
+        self.assertEqual(receipt['target_transaction'], 'core_conversion')
+        self.assertTrue(receipt['readback_exact'])
+        with sqlite3.connect(target/'webui.db') as d:
+            self.assertEqual(d.execute('PRAGMA foreign_key_check').fetchall(), [])
+
+    def test_failed_notes_insertion_keeps_final_target_absent(self):
+        before = self.source.read_bytes()
+        with patch.object(coordinator.notes, 'insert_validated_notes', side_effect=coordinator.notes.Refusal('resource_limit', exceeded_resource_budgets=[{'budget':'note_count','measured':257,'limit':256}])):
+            result = self._run('convert', 'failed-notes')
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['reason'], 'resource_limit')
+        self.assertEqual(result['exceeded_resource_budgets'], [{'budget':'note_count','measured':257,'limit':256}])
+        self.assertFalse((self.root/'failed-notes-target').exists())
+        self.assertEqual(self.source.read_bytes(), before)
+
     def test_note_grant_refuses_before_core_stage_trim(self):
         db = sqlite3.connect(self.source)
         db.execute("INSERT INTO access_grant VALUES('grant-note','note','note-one','user','u1','read',1700000005)")

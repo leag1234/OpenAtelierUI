@@ -42,16 +42,22 @@ SOURCE_COLUMNS = {
 
 
 class Refusal(Exception):
-    def __init__(self, code, published=False, output_hash=None, output_state="published_unconfirmed"):
+    def __init__(self, code, published=False, output_hash=None, output_state="published_unconfirmed", **details):
         self.code = code
         self.published = published
         self.output_hash = output_hash
         self.output_state = output_state
+        self.details = details
 
 
 def _check_time(started):
-    if time.monotonic() - started > DEADLINE_SECONDS:
-        raise Refusal("resource_limit")
+    elapsed = time.monotonic() - started
+    _check_budget("elapsed_seconds", elapsed, DEADLINE_SECONDS)
+
+
+def _check_budget(budget, measured, limit):
+    if measured > limit:
+        raise Refusal("resource_limit", exceeded_resource_budgets=[{"budget": budget, "measured": measured, "limit": limit}])
 
 
 def _hash_file(path, started, limit=MAX_DB):
@@ -66,8 +72,7 @@ def _hash_file(path, started, limit=MAX_DB):
             if not chunk:
                 break
             total += len(chunk)
-            if total > limit:
-                raise Refusal("resource_limit")
+            _check_budget("file_bytes", total, limit)
             digest.update(chunk)
     return total, digest.hexdigest()
 
@@ -81,8 +86,9 @@ def _safe_existing_file(value, started):
             if not stat.S_ISDIR(parent.lstat().st_mode):
                 raise Refusal("unsafe_input")
         info = path.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_DB:
-            raise Refusal("unsafe_input" if not stat.S_ISREG(info.st_mode) else "resource_limit")
+        if not stat.S_ISREG(info.st_mode):
+            raise Refusal("unsafe_input")
+        _check_budget("database_bytes", info.st_size, MAX_DB)
         size, digest = _hash_file(path, started)
         after = path.lstat()
         if (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) != (
@@ -115,8 +121,7 @@ def _bundle_snapshot(path, started):
         if (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
             raise Refusal("source_changed")
         total += size
-        if total > MAX_BUNDLE:
-            raise Refusal("resource_limit")
+        _check_budget("bundle_bytes", total, MAX_BUNDLE)
         result.append((label, item, (info.st_dev, info.st_ino, size, info.st_mtime_ns), digest))
     journal = Path(str(path) + "-journal")
     if journal.exists() or journal.is_symlink():
@@ -212,8 +217,7 @@ def _parse_json_text(raw, allow_dict):
     if type(raw) is not str: raise Refusal("unsupported_json")
     try:
         encoded = raw.encode("utf-8")
-        if len(encoded) > MAX_JSON_TEXT:
-            raise Refusal("resource_limit")
+        _check_budget("json_text_bytes", len(encoded), MAX_JSON_TEXT)
         value = json.loads(raw, object_pairs_hook=_strict_pairs, parse_constant=_reject_constant)
         _check_json_value(value)
     except Refusal:
@@ -259,8 +263,7 @@ def _read_notes(db, target_db):
         "SELECT id,user_id,title,data,meta,created_at,updated_at FROM note ORDER BY id LIMIT ?",
         (MAX_NOTES + 1,),
     ).fetchall()
-    if len(rows) > MAX_NOTES:
-        raise Refusal("resource_limit")
+    _check_budget("note_count", len(rows), MAX_NOTES)
     notes = {}
     aggregate_json = 0
     for row in rows:
@@ -275,9 +278,9 @@ def _read_notes(db, target_db):
         meta, meta_size = _parse_json_text(meta_raw, True)
         semantic = json.dumps({"title": title, "data": data, "meta": meta}, ensure_ascii=False,
                               allow_nan=False, separators=(",", ":")).encode("utf-8")
-        if len(semantic) > MAX_NOTE_JSON: raise Refusal("resource_limit")
+        _check_budget("note_json_bytes", len(semantic), MAX_NOTE_JSON)
         aggregate_json += data_size + meta_size
-        if aggregate_json > MAX_JSON_TOTAL: raise Refusal("resource_limit")
+        _check_budget("total_note_json_bytes", aggregate_json, MAX_JSON_TOTAL)
         if note_id in notes: raise Refusal("duplicate_note")
         _target_owner_matches(db, target_db, user_id)
         notes[note_id] = dict(id=note_id, user_id=user_id, title=title, data=data_raw, meta=meta_raw,
@@ -287,7 +290,7 @@ def _read_notes(db, target_db):
 
 def _apply_pins(db, notes):
     pins = db.execute("SELECT id,user_id,note_id,created_at FROM pinned_note ORDER BY id LIMIT ?", (MAX_PINS + 1,)).fetchall()
-    if len(pins) > MAX_PINS: raise Refusal("resource_limit")
+    _check_budget("pinned_note_count", len(pins), MAX_PINS)
     ids, pairs = set(), set()
     for pin_id, user_id, note_id, created_at in pins:
         if not _valid_identifier(pin_id) or pin_id in ids: raise Refusal("malformed_pin")
@@ -349,6 +352,29 @@ def _target_notes_state(db):
     return True
 
 
+def insert_validated_notes(target_db, notes):
+    """Insert already validated private notes inside the caller's fresh transaction."""
+    state = _target_notes_state(target_db)
+    if not state:
+        target_db.execute(
+            "CREATE TABLE openatelier_private_note (id TEXT PRIMARY KEY,"
+            "user_id TEXT NOT NULL,title TEXT NOT NULL,data TEXT,meta TEXT,"
+            "created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,"
+            "is_pinned INTEGER NOT NULL DEFAULT 0)"
+        )
+    target_db.execute(
+        "CREATE INDEX IF NOT EXISTS openatelier_private_note_owner_time "
+        "ON openatelier_private_note(user_id,updated_at DESC,id DESC)"
+    )
+    target_db.executemany(
+        "INSERT INTO openatelier_private_note "
+        "(id,user_id,title,data,meta,created_at,updated_at,is_pinned) "
+        "VALUES (?,?,?,?,?,?,?,?)",
+        [(r["id"], r["user_id"], r["title"], r["data"], r["meta"],
+          r["created_at"], r["updated_at"], r["is_pinned"]) for r in notes.values()],
+    )
+
+
 def _open_source_copy(source_path, entries, scratch_dir, started):
     copied = scratch_dir / "source.db"
     for label, path, _, digest in entries:
@@ -363,8 +389,7 @@ def _open_source_copy(source_path, entries, scratch_dir, started):
                 if not data:
                     break
                 count += len(data)
-                if count > MAX_DB:
-                    raise Refusal("resource_limit")
+                _check_budget("database_bytes", count, MAX_DB)
                 copied_hash.update(data)
                 target.write(data)
             target.flush()
@@ -422,8 +447,7 @@ def run(mode, source_db, target_db, new_target_db=None):
     started = time.monotonic()
     source_path, _, _ = _safe_existing_file(source_db, started)
     target_path, target_identity, target_file = _safe_existing_file(target_db, started)
-    if target_file[0] > MAX_DB:
-        raise Refusal("resource_limit")
+    _check_budget("database_bytes", target_file[0], MAX_DB)
     if source_path == target_path or _path_identity(source_path) == _path_identity(target_path):
         raise Refusal("input_collision")
     target_sidecars = _bundle_snapshot(target_path, started)
@@ -431,8 +455,7 @@ def run(mode, source_db, target_db, new_target_db=None):
         raise Refusal("target_sidecars_unsupported")
     source_entries = _bundle_snapshot(source_path, started)
     bundle_bytes = sum(item[2][2] for item in source_entries)
-    if bundle_bytes > MAX_BUNDLE:
-        raise Refusal("resource_limit")
+    _check_budget("bundle_bytes", bundle_bytes, MAX_BUNDLE)
     bundle_hash = hashlib.sha256("\n".join(r[0] + ":" + r[3] for r in source_entries).encode("ascii")).hexdigest()
     target_hash = target_file[1]
     if mode not in ("preview", "convert"): raise Refusal("invalid_arguments")
@@ -461,7 +484,7 @@ def run(mode, source_db, target_db, new_target_db=None):
             _apply_pins(source_conn, notes)
             notes_count = len(notes)
             pinned_count = sum(row["is_pinned"] for row in notes.values())
-            state = _target_notes_state(target_conn)
+            _target_notes_state(target_conn)
         finally:
             source_conn.close()
             target_conn.close()
@@ -472,24 +495,7 @@ def run(mode, source_db, target_db, new_target_db=None):
                 staged.execute("PRAGMA journal_mode=DELETE")
                 staged.execute("PRAGMA synchronous=FULL")
                 staged.execute("BEGIN IMMEDIATE")
-                if not state:
-                    staged.execute(
-                        "CREATE TABLE openatelier_private_note (id TEXT PRIMARY KEY,"
-                        "user_id TEXT NOT NULL,title TEXT NOT NULL,data TEXT,meta TEXT,"
-                        "created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,"
-                        "is_pinned INTEGER NOT NULL DEFAULT 0)"
-                    )
-                staged.execute(
-                    "CREATE INDEX IF NOT EXISTS openatelier_private_note_owner_time "
-                    "ON openatelier_private_note(user_id,updated_at DESC,id DESC)"
-                )
-                staged.executemany(
-                    "INSERT INTO openatelier_private_note "
-                    "(id,user_id,title,data,meta,created_at,updated_at,is_pinned) "
-                    "VALUES (?,?,?,?,?,?,?,?)",
-                    [(r["id"], r["user_id"], r["title"], r["data"], r["meta"],
-                      r["created_at"], r["updated_at"], r["is_pinned"]) for r in notes.values()],
-                )
+                insert_validated_notes(staged, notes)
                 staged.commit()
                 if staged.execute("PRAGMA integrity_check").fetchone() != ("ok",):
                     raise Refusal("corrupt_output")
@@ -500,8 +506,7 @@ def run(mode, source_db, target_db, new_target_db=None):
                 staged.close()
             if any(Path(str(copied_target) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
                 raise Refusal("target_sidecars_unsupported")
-            if copied_target.stat().st_size > MAX_FILE:
-                raise Refusal("resource_limit")
+            _check_budget("output_bytes", copied_target.stat().st_size, MAX_FILE)
             fd, name = tempfile.mkstemp(prefix="." + output.name + ".private-notes-", dir=output.parent)
             temp = Path(name)
             temp_identity = (os.fstat(fd).st_dev, os.fstat(fd).st_ino)
@@ -512,8 +517,7 @@ def run(mode, source_db, target_db, new_target_db=None):
                     shutil.copyfileobj(source, dest, 65536)
                     dest.flush()
                     os.fsync(dest.fileno())
-                if temp.stat().st_size > MAX_FILE:
-                    raise Refusal("resource_limit")
+                _check_budget("output_bytes", temp.stat().st_size, MAX_FILE)
                 if _path_identity(temp) != temp_identity: raise Refusal("output_publish_failed")
                 output_hash = _hash_file(temp, started, MAX_FILE)[1]
                 shutil.rmtree(scratch)
@@ -585,6 +589,7 @@ def main(argv=None):
         return 0
     except Refusal as error:
         result = {"ok": False, "eligible": False, "reason": error.code, "cutover": False}
+        result.update(error.details)
         if error.published:
             result.update(output_state=error.output_state, output_sha256=error.output_hash)
         print(json.dumps(result,
