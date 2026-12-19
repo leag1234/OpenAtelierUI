@@ -321,6 +321,49 @@ class ImporterTests(unittest.TestCase):
         db.commit()
         db.close()
 
+    def test_current_lineage_archive_domains_and_disabled_tool_state(self):
+        with sqlite3.connect(self.source) as db:
+            db.execute('UPDATE alembic_version SET version_num=?', (importer.V0133_ALEMBIC_HEAD,))
+            db.execute('ALTER TABLE tool ADD COLUMN is_active BOOLEAN NOT NULL DEFAULT 1')
+            db.execute('UPDATE tool SET is_active=0')
+            for table in sorted(importer.V0133_ARCHIVE_DOMAINS):
+                db.execute(f'CREATE TABLE "{table}" (id TEXT)')
+                db.execute(f'INSERT INTO "{table}" VALUES (?)', ('synthetic',))
+        report = preview(self.source, self.uploads, self.template, archive_unsupported_domains=True)
+        self.assertIn('disabled_tool_target_state_unsupported', {item['code'] for item in report['blockers']})
+        self.assertTrue(report['fatal'])
+        with sqlite3.connect(self.template) as db:
+            db.execute('ALTER TABLE tool ADD COLUMN is_active BOOLEAN NOT NULL DEFAULT 1')
+        target = self.root/'current-lineage'
+        report = convert(self.source, self.uploads, self.template, target, archive_unsupported_domains=True)
+        self.assertFalse(report['fatal'], report)
+        self.assertTrue({f'unsupported_nonempty_domain_{table}' for table in importer.V0133_ARCHIVE_DOMAINS}.issubset({item['code'] for item in report['blockers']}))
+        with sqlite3.connect(target/'webui.db') as db:
+            self.assertEqual(db.execute('SELECT is_active FROM tool').fetchall(), [(0,)])
+        with sqlite3.connect(self.source) as db:
+            db.execute('UPDATE alembic_version SET version_num=?', (importer.V0113_ALEMBIC_HEAD,))
+        legacy = preview(self.source, self.uploads, self.template, archive_unsupported_domains=True)
+        self.assertTrue(legacy['fatal'])
+        self.assertIn('unknown_source_tables', {item['code'] for item in legacy['blockers']})
+
+    def test_current_lineage_embedded_file_requires_normalized_same_owner_match(self):
+        add_chat_file_link(self.source)
+        with sqlite3.connect(self.source) as db:
+            db.execute('UPDATE alembic_version SET version_num=?', (importer.V0133_ALEMBIC_HEAD,))
+            db.execute('DELETE FROM chat_file')
+            payload = json.loads(db.execute("SELECT chat FROM chat WHERE id='c1'").fetchone()[0])
+            files = payload['history']['messages']['q']['files']
+            db.execute("UPDATE chat_message SET files=? WHERE id='c1-q'", (json.dumps(files),))
+        report = preview(self.source, self.uploads, self.template, include_private_chat_metadata=True, archive_unsupported_domains=True)
+        self.assertFalse(report['fatal'], report)
+        self.assertEqual(report['excluded_chats'], [])
+        self.assertEqual(report['chat_file_mapping']['validated_embedded_count'], 1)
+        with sqlite3.connect(self.source) as db:
+            files[0]['file']['user_id']='foreign'
+            db.execute("UPDATE chat_message SET files=? WHERE id='c1-q'", (json.dumps(files),))
+        rejected = preview(self.source, self.uploads, self.template, include_private_chat_metadata=True, archive_unsupported_domains=True)
+        self.assertEqual(rejected['excluded_chats'][0]['chat_id'], 'c1')
+
     def test_eligible_preview_is_read_only_and_reports_known_schema(self):
         hashes = digest(self.source), digest(self.template)
         report = preview(self.source, self.uploads, self.template)

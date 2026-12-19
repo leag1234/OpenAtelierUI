@@ -53,6 +53,8 @@ APP_TABLES = {"auth", "user", "chat", "chat_message", "file", "folder", "functio
 COPYABLE_TABLES = {"auth", "user", "chat", "file", "folder", "function", "tool", "model"}
 MARKER_TABLES = {"alembic_version", "migratehistory"}
 V0113_ALEMBIC_HEAD = "d4c1a8e37b62"
+V0133_ALEMBIC_HEAD = "9f6c2a8d1b43"
+V0133_ARCHIVE_DOMAINS = {"auth_session", "chat_view_state", "comment", "comment_reaction", "notification"}
 KNOWN_TABLES = {
     "access_grant", "alembic_version", "api_key", "app", "auth", "automation",
     "automation_run", "calendar", "calendar_event", "calendar_event_attendee",
@@ -1302,7 +1304,8 @@ def _exclude_chat(report: dict, chat_id, code: str, count: int = 1) -> None:
 
 def _validate_source_foreign_keys(connection: sqlite3.Connection, report: dict, *, archive_unsupported_domains: bool) -> None:
     """Account for dangling source joins without admitting them into the target."""
-    archive_only = KNOWN_TABLES - APP_TABLES - MARKER_TABLES - {
+    known_tables = KNOWN_TABLES | (V0133_ARCHIVE_DOMAINS if _source_head(connection) == V0133_ALEMBIC_HEAD else set())
+    archive_only = known_tables - APP_TABLES - MARKER_TABLES - {
         "config", "function_history", "access_grant", "group", "group_member",
         "tool_history", "model_history", "note", "pinned_note", "chat_file",
     }
@@ -1801,6 +1804,8 @@ def _validate_chat_file_links(
     upload_by_id = {row["id"]: row for row in file_rows}
     known_files = set(upload_by_id)
     missing = []
+    embedded = []
+    current_lineage = _source_head(connection) == V0133_ALEMBIC_HEAD
     upload_names = (set(p.name.casefold() for p in uploads_root.iterdir())
                     if recover_missing_attachments and uploads_root is not None else set())
     for row in links:
@@ -1891,7 +1896,19 @@ def _validate_chat_file_links(
                 for descriptor in node.get("files", []) if isinstance(node.get("files", []), list) else []:
                     nested = descriptor.get("file") if isinstance(descriptor, dict) else None
                     file_id = nested.get("id") if isinstance(nested, dict) else None
+                    if file_id is not None and not _safe_chat_file_id(file_id):
+                        invalid_chat_id = chat_id
+                        valid = False
+                        break
                     if file_id is not None and (chat_id, message_id, file_id) not in linked:
+                        # v0.13.3 chat-create stores coherent attachments in the graph
+                        # and normalized message without necessarily creating a join.
+                        if (current_lineage and isinstance(file_id, str)
+                                and _validate_current_embedded_attachment(connection, chat, message_id,
+                                                                          descriptor, files.get(file_id), upload_by_id.get(file_id))):
+                            linked.add((chat_id, message_id, file_id))
+                            embedded.append({"chat_id": chat_id, "message_id": message_id, "file_id": file_id})
+                            continue
                         invalid_chat_id = chat_id
                         valid = False
                         break
@@ -1925,15 +1942,64 @@ def _validate_chat_file_links(
     omitted_link_ids = {item["link_id"] for item in missing}
     valid_links = [row for row in links if row["chat_id"] not in _excluded_chat_ids(report)
                    and row["id"] not in omitted_link_ids]
-    if valid_links:
+    embedded = [item for item in embedded if item["chat_id"] not in _excluded_chat_ids(report)]
+    if valid_links or embedded:
         report["chat_file_mapping"] = {
             "enabled": True,
             "validated_link_count": len(valid_links),
             "target_representation": "same-owner embedded chat graph plus imported file row",
             "source_join_row_ids_and_timestamps": "retained in exact source archive",
         }
-        _block(report, "chat_file_join_metadata_archived_only", len(valid_links),
-               detail="validated file references remain embedded in copied private chat graphs; source join-row identifiers and timestamps remain archive-only")
+        if embedded:
+            report["chat_file_mapping"]["validated_embedded_count"] = len(embedded)
+        if valid_links:
+            _block(report, "chat_file_join_metadata_archived_only", len(valid_links),
+                   detail="validated file references remain embedded in copied private chat graphs; source join-row identifiers and timestamps remain archive-only")
+
+
+def _validate_current_embedded_attachment(connection, chat, message_id, descriptor, file_row, upload) -> bool:
+    """Accept only independently matched same-owner v0.13.3 embedded file records."""
+    if file_row is None or upload is None or not _safe_chat_file_id(message_id):
+        return False
+    try:
+        nested = descriptor["file"]
+        file_id = file_row["id"]
+        if (descriptor.get("type") != "file" or _attachment_identity(descriptor) != (file_id, file_id)
+                or nested.get("user_id") != chat["user_id"] or file_row["user_id"] != chat["user_id"]
+                or nested.get("filename") != file_row["filename"]
+                or descriptor.get("name", file_row["filename"]) != file_row["filename"]
+                or any(value is not None and value != upload["sha256"] for value in (nested.get("hash"), file_row["hash"]))
+                or (nested.get("path") is not None and nested["path"] != file_row["path"])):
+            return False
+        payload = json.loads(chat["chat"], object_pairs_hook=_reject_duplicate_json_keys)
+        node = payload["history"]["messages"][message_id]
+        if node.get("role") != "user" or sum(_attachment_identity(item)[0] == file_id for item in node.get("files", [])) != 1:
+            return False
+        rows = connection.execute('SELECT user_id,role,files FROM "chat_message" WHERE id=? AND chat_id=?',
+                                  (chat["id"] + "-" + message_id, chat["id"])).fetchall()
+        if len(rows) != 1 or rows[0]["user_id"] != chat["user_id"] or rows[0]["role"] != "user":
+            return False
+        normalized = json.loads(rows[0]["files"], object_pairs_hook=_reject_duplicate_json_keys)
+        if normalized != node.get("files"):
+            return False
+        # Any duplicate representation of this file must identify the same
+        # validated descriptor, rather than a foreign or ambiguous attachment.
+        references = [payload.get("files", [])]
+        preview_ids = _resolve_chat_preview_ids(payload, payload["history"]["messages"], allow_derived=True)
+        if preview_ids is not None:
+            references.extend(item.get("files", []) for item, identity in zip(payload.get("messages", []), preview_ids)
+                              if identity == message_id)
+        for items in references:
+            if items is None:
+                continue
+            if not isinstance(items, list):
+                return False
+            matches = [item for item in items if file_id in _attachment_identity(item)]
+            if len(matches) > 1 or any(item != descriptor for item in matches):
+                return False
+        return True
+    except (ValueError, TypeError, KeyError, RecursionError, sqlite3.Error):
+        return False
 
 
 def _provably_absent_attachment(descriptor, file_id, upload_names, links, owner) -> bool:
@@ -2592,7 +2658,10 @@ def _validate_object_domains(
                 or _known_missing_object_version(connection, kind, missing)
             )
         )
-        if (missing and not allowed_missing_version) or cols - (required | {"version_id"}):
+        optional_columns = {"version_id"}
+        if kind == "tool" and _source_head(connection) == V0133_ALEMBIC_HEAD:
+            optional_columns.add("is_active")
+        if (missing and not allowed_missing_version) or cols - (required | optional_columns):
             _block(report, "source_schema_mismatch_" + kind, 1, fatal=True)
             continue
         rows = [dict(row) for row in connection.execute(f'SELECT * FROM "{kind}" ORDER BY id')]
@@ -2619,6 +2688,8 @@ def _validate_object_domains(
                 if not isinstance(row.get(field), int) or isinstance(row.get(field), bool):
                     _block(report, "invalid_object_" + kind + "_timestamp", 1, fatal=True)
             if kind == "tool":
+                if "is_active" in row and row["is_active"] not in (0, 1, False, True):
+                    _block(report, "invalid_tool_active_flag", 1, fatal=True)
                 if not isinstance(row.get("content"), str):
                     _block(report, "invalid_tool_content", 1, fatal=True)
                 _json_value(row.get("specs"), list, "invalid_tool_specs", report)
@@ -3034,7 +3105,8 @@ def _inspect_source(
         report["source"]["alembic_version"] = connection.execute('SELECT version_num FROM "alembic_version" LIMIT 1').fetchone()[0] if "alembic_version" in tables and "version_num" in _columns(connection, "alembic_version") and _count(connection, "alembic_version") else None
         for table in tables:
             report["table_counts"][table] = _count(connection, table)
-        unknown_tables = sorted(set(tables) - KNOWN_TABLES)
+        known_tables = KNOWN_TABLES | (V0133_ARCHIVE_DOMAINS if _source_head(connection) == V0133_ALEMBIC_HEAD else set())
+        unknown_tables = sorted(set(tables) - known_tables)
         if unknown_tables:
             _block(report, "unknown_source_tables", len(unknown_tables), fatal=True)
         for table, required in SOURCE_REQUIRED.items():
@@ -3053,7 +3125,7 @@ def _inspect_source(
         if object_counts:
             _block(report, "source_views_or_triggers_unsupported", sum(row[1] for row in object_counts), fatal=True)
         for table in tables:
-            if table not in KNOWN_TABLES:
+            if table not in known_tables:
                 continue
             count = _count(connection, table)
             if (
@@ -3476,6 +3548,17 @@ def _inspect_source(
             archive_unsupported=archive_unsupported_domains,
         )
         object_access = _validate_object_domains(connection, report, user_ids, set(group_memberships))
+        if (_source_head(connection) == V0133_ALEMBIC_HEAD and "tool" in tables
+                and "is_active" in _columns(connection, "tool")):
+            target_template = _connect_ro(template)
+            try:
+                if "tool" in _tables(target_template) and "is_active" not in _columns(target_template, "tool"):
+                    disabled = connection.execute('SELECT COUNT(*) FROM "tool" WHERE is_active=0').fetchone()[0]
+                    if disabled:
+                        _block(report, "disabled_tool_target_state_unsupported", disabled, fatal=True)
+            finally:
+                target_template.close()
+
         _validate_source_foreign_keys(connection, report, archive_unsupported_domains=archive_unsupported_domains)
         for table in COPYABLE_TABLES & set(tables):
             if "id" not in _columns(connection, table):
@@ -3719,6 +3802,9 @@ def _copy_domains(
     }.items():
         acl_by_id = {identity: (json.dumps(value, sort_keys=True, separators=(",", ":")) if value is not None else None)
                      for (resource_kind, identity), value in object_access.items() if resource_kind == kind}
+        if (kind == "tool" and "is_active" in _columns(source, "tool")
+                and "is_active" in _columns(target, "tool")):
+            mapping["is_active"] = "is_active"
         counts[kind] = _insert_rows(source, target, kind, mapping, {"access_control": acl_by_id})
     return counts
 

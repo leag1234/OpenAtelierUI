@@ -8,6 +8,7 @@ from urllib.parse import unquote
 
 
 V0113_ALEMBIC_HEAD = "d4c1a8e37b62"
+V0133_ALEMBIC_HEAD = "9f6c2a8d1b43"
 
 
 class DatabaseMigrationRequired(RuntimeError):
@@ -18,8 +19,8 @@ def require_startup_compatible_database(database_url: str) -> None:
     """Refuse external SQLite migration lineages before any migration writes.
 
     Missing files and databases already owned by this application remain on the
-    normal initialization path. The measured v0.11.3 lineage gets its specific
-    copy-only instruction; unknown or newer external lineages fail closed.
+    normal initialization path. The measured v0.11.3 and v0.13.3 lineages receive specific
+    copy-only instructions; unknown external lineages fail closed.
     """
 
     prefixes = ("sqlite:///", "sqlite+pysqlite:///")
@@ -57,6 +58,11 @@ def require_startup_compatible_database(database_url: str) -> None:
     if heads == {V0113_ALEMBIC_HEAD}:
         raise DatabaseMigrationRequired(
             "This v0.11.3 database requires copy-only conversion before startup. "
+            "Keep the original unchanged and run openatelierui-migrate-v0113."
+        )
+    if heads == {V0133_ALEMBIC_HEAD}:
+        raise DatabaseMigrationRequired(
+            "This v0.13.3 database requires copy-only conversion before startup. "
             "Keep the original unchanged and run openatelierui-migrate-v0113."
         )
     raise DatabaseMigrationRequired(

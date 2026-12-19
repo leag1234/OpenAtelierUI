@@ -47,6 +47,13 @@ class DatabaseCompatibilityTests(unittest.TestCase):
             require_startup_compatible_database(f"sqlite:///{self.database}")
         self.assertEqual(self.database.read_bytes(), before)
 
+    def test_measured_v0133_database_requires_copy_only_conversion(self):
+        self._database_with(database_compat.V0133_ALEMBIC_HEAD)
+        before = self.database.read_bytes()
+        with self.assertRaisesRegex(DatabaseMigrationRequired, "v0.13.3 database requires copy-only"):
+            require_startup_compatible_database(f"sqlite:///{self.database}")
+        self.assertEqual(self.database.read_bytes(), before)
+
     def test_owned_database_continues_to_existing_migration_path(self):
         self._database_with("candidate-head", migratehistory=True)
         require_startup_compatible_database(f"sqlite:///{self.database}")
