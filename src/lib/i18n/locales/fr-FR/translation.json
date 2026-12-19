@@ -1,4 +1,6 @@
 {
+	"Missing attachments": "Pièces jointes manquantes",
+	"This conversation was recovered without the following missing attachments. Its original records are preserved in the migration archive.": "Cette conversation a été récupérée sans les pièces jointes manquantes ci-dessous. Ses données originales sont conservées dans l’archive de migration.",
 	"The server connection did not recover. Please retry.": "La connexion au serveur n’a pas été rétablie. Veuillez réessayer.",
 	"-1 for no limit, or a positive integer for a specific limit": "-1 pour aucune limite, ou un entier positif pour une limite spécifique",
 	"'s', 'm', 'h', 'd', 'w' or '-1' for no expiration.": " 's', 'm', 'h', 'd', 'w' ou '-1' pour une durée illimitée.",

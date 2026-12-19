@@ -189,6 +189,7 @@ MAX_OPENAI_MODEL_ID_BYTES = 256
 MAX_OPENAI_MODEL_IDS_TOTAL_BYTES = 8192
 CHAT_UNSUPPORTED = {"tasks", "summary", "last_read_at", "current_message_id", "variables", "timer_at"}
 PRIVATE_CHAT_META_KEY = "_mdk_private_saved_work"
+ATTACHMENT_RECOVERY_META_KEY = "_oa_missing_attachments"
 PRIVATE_CHAT_META_VERSION = 1
 PRIVATE_CHAT_META_MAX_BYTES = 1024
 MAX_NAMED_TOOL_CONFIG_BYTES = 16 * 1024
@@ -1307,6 +1308,7 @@ def _validate_source_foreign_keys(connection: sqlite3.Connection, report: dict, 
     }
     blocker_codes = {item["code"] for item in report["blockers"] if not item["fatal"]}
     excluded = _excluded_chat_ids(report)
+    omitted_links = {item["link_id"] for item in report.get("omitted_attachments", [])}
     counts = {}
     for table, rowid, parent, constraint in connection.execute("PRAGMA foreign_key_check"):
         archived = archive_unsupported_domains and (
@@ -1316,6 +1318,12 @@ def _validate_source_foreign_keys(connection: sqlite3.Connection, report: dict, 
             if "chat_id" in _columns(connection, table):
                 row = connection.execute(f'SELECT chat_id FROM "{table}" WHERE rowid=?', (rowid,)).fetchone()
                 archived = row is not None and row[0] in excluded
+            if table == "chat_file" and parent == "file" and omitted_links:
+                fk = [entry for entry in connection.execute('PRAGMA foreign_key_list("chat_file")')
+                      if entry[0] == constraint]
+                if len(fk) == 1 and fk[0][3:5] == ("file_id", "id"):
+                    link = connection.execute('SELECT id FROM "chat_file" WHERE rowid=?', (rowid,)).fetchone()
+                    archived = archived or (link is not None and link[0] in omitted_links)
         key = (table, parent, constraint, archived)
         counts[key] = counts.get(key, 0) + 1
     for (table, parent, constraint, archived), count in sorted(counts.items()):
@@ -1769,6 +1777,8 @@ def _validate_chat_file_links(
     file_rows: list[dict],
     *,
     allow_chat_quarantine: bool = False,
+    recover_missing_attachments: bool = False,
+    uploads_root: Path | None = None,
 ) -> None:
     """Validate selected chat-file joins against private graph descriptors and file owners."""
     tables = set(_tables(connection))
@@ -1790,6 +1800,9 @@ def _validate_chat_file_links(
     invalid_chat_id = None
     upload_by_id = {row["id"]: row for row in file_rows}
     known_files = set(upload_by_id)
+    missing = []
+    upload_names = (set(p.name.casefold() for p in uploads_root.iterdir())
+                    if recover_missing_attachments and uploads_root is not None else set())
     for row in links:
         link_id, owner, chat_id, file_id, message_id = (row[k] for k in ("id", "user_id", "chat_id", "file_id", "message_id"))
         if chat_id in _excluded_chat_ids(report):
@@ -1805,13 +1818,14 @@ def _validate_chat_file_links(
         link_ids.add(link_id)
         chat, file_row = chats.get(chat_id), files.get(file_id)
         if (not isinstance(owner, str) or not chat or chat["user_id"] != owner
-                or not file_row or file_id not in known_files or file_row["user_id"] != owner
+                or (file_row is None and not recover_missing_attachments)
+                or (file_row is not None and (file_id not in known_files or file_row["user_id"] != owner))
                 or not isinstance(message_id, str)):
             invalid_chat_id = chat_id if chat_id in chats else None
             valid = False
             break
         try:
-            payload = json.loads(chat["chat"]) if isinstance(chat["chat"], str) else chat["chat"]
+            payload = json.loads(chat["chat"], object_pairs_hook=_reject_duplicate_json_keys if recover_missing_attachments else None) if isinstance(chat["chat"], str) else chat["chat"]
             node = payload["history"]["messages"][message_id]
         except (ValueError, TypeError, KeyError):
             invalid_chat_id = chat_id if chat_id in chats else None
@@ -1834,7 +1848,23 @@ def _validate_chat_file_links(
             if (isinstance(nested, dict) and nested.get("id") == file_id
                     and descriptor.get("id") == file_id):
                 matches.append(nested)
-        if len(matches) != 1 or matches[0].get("user_id") != owner or matches[0].get("filename") != file_row["filename"]:
+        if len(matches) != 1 or matches[0].get("user_id") != owner:
+            invalid_chat_id = chat_id
+            valid = False
+            break
+        if file_row is None:
+            descriptor = next(item for item in descriptors if isinstance(item, dict)
+                              and item.get("file") is matches[0])
+            if not _provably_absent_attachment(descriptor, file_id, upload_names, links, owner):
+                invalid_chat_id = chat_id
+                valid = False
+                break
+            missing.append({"chat_id": chat_id, "message_id": message_id, "file_id": file_id,
+                            "link_id": link_id, "filename": matches[0]["filename"],
+                            "code": "missing_attachment_omitted"})
+            linked.add((chat_id, message_id, file_id))
+            continue
+        if matches[0].get("filename") != file_row["filename"]:
             invalid_chat_id = chat_id
             valid = False
             break
@@ -1877,10 +1907,24 @@ def _validate_chat_file_links(
                 report,
                 file_rows,
                 allow_chat_quarantine=True,
+                recover_missing_attachments=recover_missing_attachments,
+                uploads_root=uploads_root,
             )
         _block(report, "private_chat_file_reference_invalid_or_ambiguous", 1, fatal=True)
         return
-    valid_links = [row for row in links if row["chat_id"] not in _excluded_chat_ids(report)]
+    if missing:
+        for chat_id in sorted({item["chat_id"] for item in missing}):
+            entries = [item for item in missing if item["chat_id"] == chat_id]
+            if not _validate_recovery_representations(connection, chats[chat_id], entries):
+                _exclude_chat(report, chat_id, "private_chat_file_reference_invalid_or_ambiguous")
+        missing = [item for item in missing if item["chat_id"] not in _excluded_chat_ids(report)]
+        if missing:
+            report["omitted_attachments"] = missing
+            _block(report, "missing_attachment_omitted", len(missing),
+                   detail="Unavailable attachments omitted from the copied conversation; original records retained in the exact archive.")
+    omitted_link_ids = {item["link_id"] for item in missing}
+    valid_links = [row for row in links if row["chat_id"] not in _excluded_chat_ids(report)
+                   and row["id"] not in omitted_link_ids]
     if valid_links:
         report["chat_file_mapping"] = {
             "enabled": True,
@@ -1890,6 +1934,115 @@ def _validate_chat_file_links(
         }
         _block(report, "chat_file_join_metadata_archived_only", len(valid_links),
                detail="validated file references remain embedded in copied private chat graphs; source join-row identifiers and timestamps remain archive-only")
+
+
+def _provably_absent_attachment(descriptor, file_id, upload_names, links, owner) -> bool:
+    """Only a coherent file descriptor whose row and upload are both absent qualifies."""
+    nested = descriptor["file"]
+    filename = nested.get("filename")
+    if (descriptor.get("type") != "file" or not _safe_chat_file_id(filename)
+            or any(char in filename or char in file_id for char in ("/", "\\"))
+            or filename in {".", ".."} or descriptor.get("name", filename) != filename
+            or any(name.startswith((file_id + "_").casefold()) for name in upload_names)
+            or any(row["file_id"] == file_id and row["user_id"] != owner for row in links)):
+        return False
+    path = nested.get("path")
+    if path is not None and (not isinstance(path, str) or "\\" in path
+                             or ".." in PurePosixPath(path).parts
+                             or PurePosixPath(path).name != f"{file_id}_{filename}"):
+        return False
+    url = descriptor.get("url")
+    return url is None or url == file_id or url == f"/api/v1/files/{file_id}"
+
+
+def _attachment_identity(descriptor):
+    if not isinstance(descriptor, dict):
+        return None, None
+    nested = descriptor.get("file")
+    return descriptor.get("id"), nested.get("id") if isinstance(nested, dict) else None
+
+
+def _validate_recovery_representations(connection, chat, entries) -> bool:
+    """Check every mapped attachment list before permitting any omissions for this chat."""
+    try:
+        payload = json.loads(chat["chat"], object_pairs_hook=_reject_duplicate_json_keys)
+        nodes = payload["history"]["messages"]
+        by_message = {}
+        by_file = {}
+        for entry in entries:
+            file_id, message_id = entry["file_id"], entry["message_id"]
+            descriptor = next(item for item in nodes[message_id]["files"]
+                              if _attachment_identity(item) == (file_id, file_id))
+            by_message.setdefault(message_id, {})[file_id] = descriptor
+            by_file.setdefault(file_id, []).append(descriptor)
+        missing_ids = set(by_file)
+
+        def valid_list(items, expected):
+            if items is None:
+                return True
+            if not isinstance(items, list):
+                return False
+            seen = set()
+            for descriptor in items:
+                outer, inner = _attachment_identity(descriptor)
+                if not any(isinstance(identity, str) and identity in missing_ids for identity in (outer, inner)):
+                    continue
+                if not isinstance(outer, str) or outer != inner or outer in seen:
+                    return False
+                if descriptor not in expected.get(outer, []):
+                    return False
+                seen.add(outer)
+            return True
+
+        def expected_for(message_id):
+            return {file_id: [descriptor] for file_id, descriptor in by_message.get(message_id, {}).items()}
+
+        if not valid_list(payload.get("files"), by_file):
+            return False
+        for message_id, node in nodes.items():
+            if not valid_list(node.get("files"), expected_for(message_id)):
+                return False
+        normalized = (connection.execute('SELECT id,files FROM "chat_message" WHERE chat_id=?', (chat["id"],))
+                      if "files" in _columns(connection, "chat_message") else ())
+        for row in normalized:
+            value = json.loads(row["files"], object_pairs_hook=_reject_duplicate_json_keys) if row["files"] else None
+            message_id = row["id"][len(chat["id"]) + 1:]
+            if not valid_list(value, expected_for(message_id)):
+                return False
+            if value and value != nodes[message_id].get("files"):
+                return False
+        preview_ids = _resolve_chat_preview_ids(payload, nodes, allow_derived=True)
+        if preview_ids is None:
+            # The existing preview reconstruction would replace its contents. A recovery
+            # must first have an unambiguous mapping for any attachment-bearing preview.
+            return all(isinstance(item, dict) and not item.get("files") for item in payload.get("messages", []))
+        for item, message_id in zip(payload.get("messages", []), preview_ids):
+            if not valid_list(item.get("files"), expected_for(message_id)):
+                return False
+            if item.get("files") and item["files"] != nodes[message_id].get("files"):
+                return False
+        return True
+    except (ValueError, TypeError, KeyError, StopIteration, RecursionError):
+        return False
+
+
+def _remove_recovered_attachments(payload, metadata, entries):
+    """Remove only the validated missing attachment identities from copied lists."""
+    if not entries:
+        return
+    missing_ids = {item["file_id"] for item in entries}
+    def omitted(descriptor):
+        outer, _ = _attachment_identity(descriptor)
+        return isinstance(outer, str) and outer in missing_ids
+
+    containers = [payload, *payload["history"]["messages"].values(), *payload.get("messages", [])]
+    for container in containers:
+        if isinstance(container.get("files"), list):
+            container["files"] = [descriptor for descriptor in container["files"] if not omitted(descriptor)]
+    metadata[ATTACHMENT_RECOVERY_META_KEY] = {
+        "version": 1,
+        "filenames": [item["filename"] for item in entries],
+    }
 
 
 def _safe_chat_file_id(value) -> bool:
@@ -2252,6 +2405,11 @@ def _private_chat_metadata_overrides(
             _block(report, "private_chat_metadata_marker_too_large", 1, fatal=True)
             continue
         metadata[PRIVATE_CHAT_META_KEY] = marker
+        omissions = [item for item in report.get("omitted_attachments", []) if item["chat_id"] == chat_id]
+        if omissions and ATTACHMENT_RECOVERY_META_KEY in metadata:
+            _block(report, "private_chat_attachment_recovery_marker_collision", 1, fatal=True)
+            continue
+        _remove_recovered_attachments(payload, metadata, omissions)
         overrides[chat_id] = {
             "chat": json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
             "meta": json.dumps(metadata, ensure_ascii=False, separators=(",", ":")),
@@ -2819,6 +2977,7 @@ def _inspect_source(
     old_template: str | Path,
     *,
     include_private_chat_metadata: bool = False,
+    recover_missing_attachments: bool = False,
     include_named_tool_configuration: bool = False,
     include_user_profile_fields: bool = False,
     include_api_keys: bool = False,
@@ -2829,6 +2988,8 @@ def _inspect_source(
     include_function_history: bool = False,
     archive_unsupported_domains: bool = False,
 ) -> dict:
+    if recover_missing_attachments and not (include_private_chat_metadata and archive_unsupported_domains):
+        raise MigrationError("attachment_recovery_requires_partial_copy", "Attachment recovery requires explicit private-chat partial copy.")
     started = time.perf_counter()
     source = _db_path(source_db, label="source database")
     template = _db_path(old_template, label="old target template")
@@ -3080,6 +3241,8 @@ def _inspect_source(
                 report,
                 file_rows,
                 allow_chat_quarantine=archive_unsupported_domains,
+                recover_missing_attachments=(recover_missing_attachments and archive_unsupported_domains),
+                uploads_root=upload_root,
             )
         private_chat_overrides = (
             _private_chat_metadata_overrides(
@@ -3335,6 +3498,7 @@ def inspect_source(
     old_template: str | Path,
     *,
     include_private_chat_metadata: bool = False,
+    recover_missing_attachments: bool = False,
     include_named_tool_configuration: bool = False,
     include_user_profile_fields: bool = False,
     include_api_keys: bool = False,
@@ -3351,6 +3515,7 @@ def inspect_source(
         uploads_root,
         old_template,
         include_private_chat_metadata=include_private_chat_metadata,
+        recover_missing_attachments=recover_missing_attachments,
         include_named_tool_configuration=include_named_tool_configuration,
         include_user_profile_fields=include_user_profile_fields,
         include_api_keys=include_api_keys,
@@ -3369,6 +3534,7 @@ def preview(
     old_template: str | Path,
     *,
     include_private_chat_metadata: bool = False,
+    recover_missing_attachments: bool = False,
     include_named_tool_configuration: bool = False,
     include_user_profile_fields: bool = False,
     include_api_keys: bool = False,
@@ -3384,6 +3550,7 @@ def preview(
         uploads_root,
         old_template,
         include_private_chat_metadata=include_private_chat_metadata,
+        recover_missing_attachments=recover_missing_attachments,
         include_named_tool_configuration=include_named_tool_configuration,
         include_user_profile_fields=include_user_profile_fields,
         include_api_keys=include_api_keys,
@@ -3587,6 +3754,7 @@ def convert(
     runtime_data_root: str | Path = "/app/backend/data",
     include_history_sidecar: bool = False,
     include_private_chat_metadata: bool = False,
+    recover_missing_attachments: bool = False,
     include_named_tool_configuration: bool = False,
     include_user_profile_fields: bool = False,
     include_api_keys: bool = False,
@@ -3604,6 +3772,7 @@ def convert(
         uploads_root,
         old_template,
         include_private_chat_metadata=include_private_chat_metadata,
+        recover_missing_attachments=recover_missing_attachments,
         include_named_tool_configuration=include_named_tool_configuration,
         include_user_profile_fields=include_user_profile_fields,
         include_api_keys=include_api_keys,

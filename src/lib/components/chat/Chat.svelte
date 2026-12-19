@@ -2431,6 +2431,17 @@
 					{initNewChat}
 				/>
 
+				{#if chat?.id === $chatId && chat?.meta?._oa_missing_attachments?.version === 1 && Array.isArray(chat.meta._oa_missing_attachments.filenames) && chat.meta._oa_missing_attachments.filenames.length > 0}
+					<aside class="mx-3 my-2 max-h-32 overflow-auto rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-950 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-100" role="status" aria-label={$i18n.t('Missing attachments')}>
+						<p>{$i18n.t('This conversation was recovered without the following missing attachments. Its original records are preserved in the migration archive.')}</p>
+						<ul class="list-disc pl-5 break-all">
+							{#each chat.meta._oa_missing_attachments.filenames as filename}
+								{#if typeof filename === 'string'}<li>{filename}</li>{/if}
+							{/each}
+						</ul>
+					</aside>
+				{/if}
+
 				<div
 					id={nativeCompatibility ? 'chat-pane' : undefined}
 					class={nativeCompatibility

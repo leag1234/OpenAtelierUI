@@ -312,6 +312,93 @@ class AtlasCopyCoordinatorTests(unittest.TestCase):
         self.assertEqual((Path(report['archive']['path']) / 'source.sqlite').read_bytes(), before)
         self.assertEqual(self.source.read_bytes(), before)
 
+    def test_explicit_missing_attachment_recovery_preserves_graph_and_valid_files(self):
+        with sqlite3.connect(self.source) as db:
+            add_chat_copy(db, "c2")
+        add_chat_file_link(self.source)
+        with sqlite3.connect(self.source) as db:
+            db.execute('CREATE UNIQUE INDEX chat_pk_fixture ON chat(id)')
+            db.execute('CREATE UNIQUE INDEX file_pk_fixture ON file(id)')
+            db.execute('ALTER TABLE chat_file RENAME TO previous_chat_file')
+            db.execute('CREATE TABLE chat_file(id TEXT PRIMARY KEY,user_id TEXT NOT NULL,chat_id TEXT NOT NULL REFERENCES chat(id),file_id TEXT NOT NULL REFERENCES file(id),message_id TEXT,created_at BIGINT NOT NULL,updated_at BIGINT NOT NULL)')
+            db.execute('INSERT INTO chat_file SELECT * FROM previous_chat_file')
+            db.execute('DROP TABLE previous_chat_file')
+            db.execute("INSERT INTO chat_file VALUES('missing-link','u1','c1','deleted-file','q',10,11)")
+            payload = json.loads(db.execute("SELECT chat FROM chat WHERE id='c1'").fetchone()[0])
+            graph = payload['history']['messages']
+            missing = {'type': 'file', 'id': 'deleted-file', 'name': 'deleted.txt', 'url': 'deleted-file',
+                       'file': {'id': 'deleted-file', 'user_id': 'u1', 'filename': 'deleted.txt',
+                                'path': '/app/data/uploads/deleted-file_deleted.txt'}}
+            graph['q']['files'].append(missing)
+            payload['files'] = graph['q']['files']
+            payload['messages'] = [graph['q'], graph['b']]
+            db.execute("UPDATE chat SET chat=? WHERE id='c1'", (json.dumps(payload),))
+            db.execute("UPDATE chat_message SET files=? WHERE id='c1-q'", (json.dumps(graph['q']['files']),))
+        before = self.source.read_bytes()
+        previews = self._run('preview', 'recovery-preview', recover_missing_attachments=True)
+        self.assertTrue(previews['ok'], previews)
+        self.assertEqual(previews['omitted_attachment_count'], 1)
+        self.assertEqual(previews['excluded_chat_count'], 0)
+        with self.assertRaises(coordinator.Refusal) as refused:
+            self._run('convert', 'missing-opt-in', recover_missing_attachments=True)
+        self.assertEqual(refused.exception.code, 'attachment_recovery_requires_partial_copy')
+        result = self._run('convert', 'recovery', allow_partial_copy=True, recover_missing_attachments=True)
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(result['status'], 'converted_partial_copy_only')
+        self.assertEqual(result['omitted_attachments'], previews['omitted_attachments'])
+        target = self.root / 'recovery-target'
+        with sqlite3.connect(target / 'webui.db') as db:
+            self.assertEqual(db.execute('SELECT id FROM chat ORDER BY id').fetchall(), [('c1',), ('c2',)])
+            recovered, meta = map(json.loads, db.execute("SELECT chat,meta FROM chat WHERE id='c1'").fetchone())
+            self.assertEqual(recovered['history']['currentId'], 'b')
+            self.assertEqual(set(recovered['history']['messages']), {'q', 'a', 'b'})
+            self.assertEqual(recovered['history']['messages']['q']['childrenIds'], ['a', 'b'])
+            self.assertEqual(recovered['history']['messages']['a']['content'], 'Answer A')
+            self.assertEqual(recovered['history']['messages']['b']['content'], 'Answer B')
+            self.assertEqual(recovered['history']['messages']['q']['content'], 'Question')
+            for files in (recovered['files'], recovered['history']['messages']['q']['files'], recovered['messages'][0]['files']):
+                self.assertEqual([item['id'] for item in files], ['f1'])
+            self.assertEqual(meta['_oa_missing_attachments'], {'version': 1, 'filenames': ['deleted.txt']})
+            self.assertEqual(db.execute('SELECT id FROM file').fetchall(), [('f1',)])
+            self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(), [])
+            self.assertEqual(db.execute('PRAGMA integrity_check').fetchone(), ('ok',))
+        core_report = json.loads((self.root / 'recovery-workspace' / 'core-convert.json').read_text())
+        self.assertEqual((Path(core_report['archive']['path']) / 'source.sqlite').read_bytes(), before)
+        self.assertEqual(self.source.read_bytes(), before)
+        self.assertEqual((target / 'uploads' / 'f1_synthetic.html').read_bytes(), (self.uploads / 'f1_synthetic.html').read_bytes())
+
+    def test_recovery_refuses_ambiguous_missing_attachment_representations(self):
+        for case in ('foreign-owner', 'mismatched-id', 'missing-descriptor', 'orphan-upload', 'flat-conflict', 'normalized-conflict'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                source, uploads, template = root/'source.db', root/'uploads', root/'template.db'
+                build_source(source, uploads)
+                build_template(template)
+                add_chat_file_link(source, file_id='absent', descriptor=case != 'missing-descriptor')
+                with sqlite3.connect(source) as db:
+                    payload = json.loads(db.execute("SELECT chat FROM chat WHERE id='c1'").fetchone()[0])
+                    if case != 'missing-descriptor':
+                        descriptor = payload['history']['messages']['q']['files'][0]
+                        descriptor['file']['path'] = '/app/data/uploads/absent_synthetic.html'
+                        if case == 'foreign-owner':
+                            descriptor['file']['user_id'] = 'another-owner'
+                        if case == 'mismatched-id':
+                            descriptor['file']['id'] = 'f1'
+                        if case == 'orphan-upload':
+                            (uploads/'absent_synthetic.html').write_bytes(b'present')
+                        if case in {'flat-conflict', 'normalized-conflict'}:
+                            conflict = json.loads(json.dumps(descriptor))
+                            conflict['file']['user_id'] = 'another-owner'
+                            if case == 'flat-conflict':
+                                payload['messages'] = [{'id': 'q', 'role': 'user', 'content': 'Question', 'files': [conflict]}]
+                            else:
+                                db.execute("UPDATE chat_message SET files=? WHERE id='c1-q'", (json.dumps([conflict]),))
+                        db.execute("UPDATE chat SET chat=? WHERE id='c1'", (json.dumps(payload),))
+                report = coordinator.core.preview(source, uploads, template, include_private_chat_metadata=True,
+                                                  archive_unsupported_domains=True, recover_missing_attachments=True)
+                self.assertEqual(report.get('omitted_attachments', []), [], report)
+                self.assertIn('c1', {entry['chat_id'] for entry in report['excluded_chats']})
+
     def test_explicit_partial_copy_quarantines_only_chat_local_anomalies(self):
         db = sqlite3.connect(self.source)
         for chat_id in ("c2", "c3", "c4"):

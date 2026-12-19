@@ -26,7 +26,8 @@ MAX_UPLOAD_FILES = core.MAX_UPLOAD_FILES
 CHUNK = 64 * 1024
 FLAGS = ("include_private_chat_metadata", "include_named_tool_configuration", "include_user_profile_fields",
          "include_api_keys", "include_api_key_configuration", "include_openai_configuration",
-         "include_user_permissions", "include_identity_configuration", "include_function_history")
+         "include_user_permissions", "include_identity_configuration", "include_function_history",
+         "recover_missing_attachments")
 
 
 class Refusal(Exception):
@@ -289,6 +290,8 @@ def run(mode, source_db, uploads_root, template_path, workspace_dir, target_dir=
         runtime_data_root="/app/backend/data", include_history_sidecar=False, allow_partial_copy=False, **options):
     if mode not in ("preview", "convert") or (mode == "convert") != bool(target_dir):
         raise Refusal("invalid_arguments")
+    if mode == "convert" and options.get("recover_missing_attachments") and not allow_partial_copy:
+        raise Refusal("attachment_recovery_requires_partial_copy")
     source = core._db_path(source_db, label="source database")
     template = core._db_path(template_path, label="old target template")
     uploads = Path(uploads_root)
@@ -355,6 +358,8 @@ def run(mode, source_db, uploads_root, template_path, workspace_dir, target_dir=
                 if isinstance(item, dict) and isinstance(item.get("chat_id"), str)
             }),
             "excluded_chats": core_report.get("excluded_chats", []),
+            "omitted_attachments": core_report.get("omitted_attachments", []),
+            "omitted_attachment_count": len(core_report.get("omitted_attachments", [])),
             "target_created": False,
             "database_bytes": database_bytes, "upload_bytes": upload_bytes,
             "input_bytes": database_bytes + upload_bytes,
