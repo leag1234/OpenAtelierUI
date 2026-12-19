@@ -14,7 +14,7 @@ from unittest.mock import patch
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import migrate_atlas_copy as coordinator
-from test_migrate_sqlite import add_chat_file_link, build_source, build_template
+from test_migrate_sqlite import add_chat_file_link, add_group_import_schema, insert_flat_group, build_source, build_template
 from test_openatelierui_instance import DockerDouble, IMAGE
 from validation import openatelierui_instance as instance
 
@@ -311,6 +311,43 @@ class AtlasCopyCoordinatorTests(unittest.TestCase):
             self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(), [])
         self.assertEqual((Path(report['archive']['path']) / 'source.sqlite').read_bytes(), before)
         self.assertEqual(self.source.read_bytes(), before)
+
+    def test_current_lineage_group_and_reserved_metadata_partial_copy(self):
+        add_group_import_schema(self.source, self.template)
+        insert_flat_group(self.source)
+        with sqlite3.connect(self.source) as db:
+            db.execute('UPDATE alembic_version SET version_num=?', (coordinator.core.V0133_ALEMBIC_HEAD,))
+            add_chat_copy(db, "c2")
+            db.execute('UPDATE chat SET meta=? WHERE id=?', ('{"_mdk_private_saved_work":{"version":1,"last_read_at":7}}', 'c2'))
+            db.execute('UPDATE "group" SET meta=?,permissions=?', ('null', '{"features":{"api_keys":true}}'))
+        for allowed in (True, False):
+            label = str(allowed).lower()
+            with sqlite3.connect(self.source) as db:
+                db.execute('UPDATE "group" SET meta=?,permissions=?', ('null' if allowed else None, json.dumps({'features':{'api_keys':allowed}})))
+            before = self.source.read_bytes()
+            report = self._run('preview', 'group-preview-'+label)
+            self.assertTrue(report['ok'], report)
+            self.assertEqual(report['excluded_chats'], [{'chat_id':'c2','code':'private_chat_metadata_reserved_key_collision','count':1,'metadata_key':'_mdk_private_saved_work'}])
+            refused = self._run('convert', 'group-refuse-'+label)
+            self.assertEqual(refused['reason'], 'partial_copy_requires_explicit_opt_in')
+            result = self._run('convert', 'group-convert-'+label, allow_partial_copy=True)
+            self.assertTrue(result['ok'], result)
+            target = self.root / ('group-convert-'+label+'-target')
+            with sqlite3.connect(target/'webui.db') as db:
+                self.assertEqual(db.execute('SELECT id FROM chat').fetchall(), [('c1',)])
+                permissions, members, meta = db.execute('SELECT permissions,user_ids,meta FROM "group"').fetchone()
+                self.assertEqual(json.loads(permissions), {'features':{'api_keys':allowed}})
+                self.assertEqual(json.loads(members), ['u1'])
+                self.assertIsNone(meta)
+                self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(), [])
+            receipt = json.loads((self.root/('group-convert-'+label+'-workspace')/'core-convert.json').read_text())
+            self.assertEqual(receipt['group_import']['api_key_permission_groups'], 1)
+            self.assertEqual((Path(receipt['archive']['path'])/'source.sqlite').read_bytes(), before)
+            self.assertEqual(self.source.read_bytes(), before)
+        for i, malformed in enumerate(('{"features":{"api_keys":1}}','{"features":{"api_keys":true,"api_keys":false}}','{"features":{"api_keys":true,"other":true}}')):
+            with sqlite3.connect(self.source) as db:
+                db.execute('UPDATE "group" SET permissions=?', (malformed,))
+            self.assertFalse(self._run('preview', f'group-invalid-{i}')['ok'])
 
     def test_conversion_resource_refusal_names_measured_budget(self):
         before = self.source.read_bytes()

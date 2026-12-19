@@ -1298,18 +1298,20 @@ def _excluded_chat_ids(report: dict) -> set[str]:
     }
 
 
-def _exclude_chat(report: dict, chat_id, code: str, count: int = 1) -> None:
+def _exclude_chat(report: dict, chat_id, code: str, count: int = 1, *, metadata_key: str | None = None) -> None:
     if not isinstance(chat_id, str) or not chat_id:
         _block(report, code, count, fatal=True, detail="chat-local failure could not be attributed safely")
         return
     item = {"chat_id": chat_id, "code": code, "count": int(count)}
+    if metadata_key is not None:
+        item["metadata_key"] = metadata_key
     if item not in report.setdefault("excluded_chats", []):
         report["excluded_chats"].append(item)
     _block(
         report,
         code,
         count,
-        diagnostic={"chat_id": chat_id},
+        diagnostic={"chat_id": chat_id, **({"metadata_key": metadata_key} if metadata_key is not None else {})},
         detail="conversation is retained in the exact source archive and omitted from explicit partial copy",
     )
 
@@ -1605,6 +1607,7 @@ def _validate_chat(
         elif owners[message["chat_id"]] != message["user_id"]:
             _block(report, "normalized_message_owner_mismatch", 1, fatal=True)
     seen = set()
+    current_lineage = _source_head(connection) == V0133_ALEMBIC_HEAD
     for row in connection.execute('SELECT * FROM "chat" ORDER BY id'):
         chat = dict(row)
         chat_id = chat["id"]
@@ -1613,6 +1616,15 @@ def _validate_chat(
         if chat_id in seen:
             _block(report, "duplicate_chat_id", 1, fatal=True)
         seen.add(chat_id)
+        if current_lineage and allow_chat_quarantine and include_private_chat_metadata:
+            try:
+                metadata = json.loads(chat["meta"], object_pairs_hook=_reject_duplicate_json_keys)
+            except (ValueError, TypeError):
+                metadata = None
+            if isinstance(metadata, dict) and PRIVATE_CHAT_META_KEY in metadata:
+                _exclude_chat(report, chat_id, "private_chat_metadata_reserved_key_collision",
+                              metadata_key=PRIVATE_CHAT_META_KEY)
+                continue
         try:
             payload = json.loads(chat["chat"]) if isinstance(chat["chat"], str) else chat["chat"]
         except (ValueError, TypeError):
@@ -2318,7 +2330,8 @@ def _private_chat_metadata_overrides(
             _block(report, "private_chat_metadata_invalid_source_meta", 1, fatal=True)
             continue
         if PRIVATE_CHAT_META_KEY in metadata:
-            _block(report, "private_chat_metadata_reserved_key_collision", 1, fatal=True)
+            _block(report, "private_chat_metadata_reserved_key_collision", 1, fatal=True,
+                   diagnostic={"chat_id": chat_id, "metadata_key": PRIVATE_CHAT_META_KEY})
             continue
         read_at = chat.get("last_read_at")
         if read_at is not None and (type(read_at) is not int or read_at < 0):
@@ -2616,6 +2629,8 @@ def _validate_group_domains(
     if len(group_ids) != len(set(group_ids)):
         _block(report, "duplicate_group_id", len(group_ids) - len(set(group_ids)), fatal=True)
     known_groups = {value for value in group_ids if isinstance(value, str) and value.strip()}
+    current_lineage = _source_head(connection) == V0133_ALEMBIC_HEAD
+    api_key_permission_count = 0
     for row in groups:
         owner_id = row.get("user_id")
         if not isinstance(owner_id, str) or owner_id not in user_ids:
@@ -2633,11 +2648,23 @@ def _validate_group_domains(
         if data != {"config": {"share": "members"}}:
             _block(report, "unsupported_group_data_profile", 1, fatal=True)
         meta = row.get("meta")
-        if meta is not None:
+        if meta is not None and not (current_lineage and archive_unsupported and isinstance(meta, str) and meta.strip() == "null"):
             _block(report, "unsupported_group_meta_profile", 1, fatal=True)
-        permissions = _json_value(row.get("permissions"), dict, "invalid_group_permissions", report)
-        if permissions != {}:
-            _block(report, "unsupported_group_permissions", 1, fatal=True)
+        raw_permissions = row.get("permissions")
+        try:
+            permissions = json.loads(raw_permissions, object_pairs_hook=_reject_duplicate_json_keys) if isinstance(raw_permissions, str) else raw_permissions
+        except (ValueError, TypeError):
+            permissions = None
+        if not isinstance(permissions, dict):
+            _block(report, "invalid_group_permissions", 1, fatal=True)
+        elif permissions:
+            features = permissions.get("features")
+            if (current_lineage and archive_unsupported and set(permissions) == {"features"}
+                    and isinstance(features, dict) and set(features) == {"api_keys"}
+                    and type(features["api_keys"]) is bool):
+                api_key_permission_count += 1
+            else:
+                _block(report, "unsupported_group_permissions", 1, fatal=True)
 
     members = [dict(row) for row in connection.execute('SELECT * FROM "group_member" ORDER BY group_id,created_at,id')]
     member_ids = [row.get("id") for row in members]
@@ -2673,6 +2700,8 @@ def _validate_group_domains(
         "memberships": len(members),
         "membership_ids_and_timestamps": "retained in exact source archive; old target stores user_ids only",
     }
+    if api_key_permission_count:
+        report["group_import"]["api_key_permission_groups"] = api_key_permission_count
     if members:
         _block(report, "group_membership_identity_and_time_not_preserved", len(members),
                detail="old group JSON retains exact member IDs, not current group_member row IDs or timestamps")
