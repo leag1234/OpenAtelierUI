@@ -2432,7 +2432,7 @@
 				/>
 
 				{#if chat?.id === $chatId && chat?.meta?._oa_missing_attachments?.version === 1 && Array.isArray(chat.meta._oa_missing_attachments.filenames) && chat.meta._oa_missing_attachments.filenames.length > 0}
-					<aside class="mx-3 my-2 max-h-32 overflow-auto rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-950 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-100" role="status" aria-label={$i18n.t('Missing attachments')}>
+					<aside class="mx-3 mb-2 shrink-0 relative z-20 max-h-32 overflow-auto rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-950 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-100 {nativeCompatibility ? ($mobile ? 'mt-24' : 'mt-12') : 'mt-16'}" role="status" aria-label={$i18n.t('Missing attachments')}>
 						<p>{$i18n.t('This conversation was recovered without the following missing attachments. Its original records are preserved in the migration archive.')}</p>
 						<ul class="list-disc pl-5 break-all">
 							{#each chat.meta._oa_missing_attachments.filenames as filename}
