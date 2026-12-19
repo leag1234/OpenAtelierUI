@@ -47,6 +47,8 @@ write_history_sidecar = _HISTORY_MODULE.write_history_sidecar
 MAX_DATABASE_BYTES = 8 * 1024 * 1024 * 1024
 MAX_UPLOAD_BYTES = 512 * 1024 * 1024 * 1024
 MAX_UPLOAD_FILES = 250_000
+PROVISIONAL_CONVERSION_ELAPSED_SECONDS = 30
+PROVISIONAL_CONVERSION_PEAK_RSS_BYTES = 256 * 1024 * 1024
 # Compatibility alias for callers that bound a single SQLite input.
 MAX_INPUT_BYTES = MAX_DATABASE_BYTES
 APP_TABLES = {"auth", "user", "chat", "chat_message", "file", "folder", "function", "tool", "model"}
@@ -1595,8 +1597,7 @@ def _validate_chat(
         return
     if _count(connection, "chat") == 0:
         return
-    rows = [dict(row) for row in connection.execute('SELECT * FROM "chat" ORDER BY id')]
-    owners = {row["id"]: row["user_id"] for row in rows}
+    owners = {row["id"]: row["user_id"] for row in connection.execute('SELECT id,user_id FROM "chat"')}
     chat_ids = set(owners)
     for message in connection.execute('SELECT id,chat_id,user_id FROM "chat_message"'):
         if message["chat_id"] not in chat_ids:
@@ -1604,7 +1605,8 @@ def _validate_chat(
         elif owners[message["chat_id"]] != message["user_id"]:
             _block(report, "normalized_message_owner_mismatch", 1, fatal=True)
     seen = set()
-    for chat in rows:
+    for row in connection.execute('SELECT * FROM "chat" ORDER BY id'):
+        chat = dict(row)
         chat_id = chat["id"]
         if chat_id in _excluded_chat_ids(report):
             continue
@@ -1808,7 +1810,7 @@ def _validate_chat_file_links(
             or not SOURCE_REQUIRED["file"].issubset(_columns(connection, "file"))):
         _block(report, "private_chat_file_schema_or_limit_unsupported", 1, fatal=True)
         return
-    chats = {row["id"]: row for row in connection.execute('SELECT id,user_id,chat FROM "chat"')}
+    chat_ids = {row["id"] for row in connection.execute('SELECT id FROM "chat"')}
     files = {row["id"]: row for row in connection.execute('SELECT id,user_id,filename,hash,path FROM "file"')}
     links = connection.execute('SELECT * FROM "chat_file" ORDER BY id').fetchall() if rows_count else []
     link_ids, linked = set(), set()
@@ -1829,14 +1831,15 @@ def _validate_chat_file_links(
         if (not _safe_chat_file_id(link_id) or not _safe_chat_file_id(owner)
                 or not _safe_chat_file_id(chat_id) or not _safe_chat_file_id(file_id)
                 or (not _safe_chat_file_id(message_id) and not (
-                    current_lineage and allow_chat_quarantine and chat_id not in chats and message_id is None))
+                    current_lineage and allow_chat_quarantine and chat_id not in chat_ids and message_id is None))
                 or link_id in link_ids or type(row["created_at"]) is not int or row["created_at"] < 0
                 or type(row["updated_at"]) is not int or row["updated_at"] < 0):
-            invalid_chat_id = chat_id if chat_id in chats else None
+            invalid_chat_id = chat_id if chat_id in chat_ids else None
             valid = False
             break
         link_ids.add(link_id)
-        chat, file_row = chats.get(chat_id), files.get(file_id)
+        chat = connection.execute('SELECT id,user_id,chat FROM "chat" WHERE id=?', (chat_id,)).fetchone()
+        file_row = files.get(file_id)
         if (current_lineage and allow_chat_quarantine and chat is None
                 and file_row is not None and file_row["user_id"] == owner and file_id in known_files):
             # This relationship cannot become active: the parent conversation
@@ -1848,14 +1851,14 @@ def _validate_chat_file_links(
                 or (file_row is None and not recover_missing_attachments)
                 or (file_row is not None and (file_id not in known_files or file_row["user_id"] != owner))
                 or not isinstance(message_id, str)):
-            invalid_chat_id = chat_id if chat_id in chats else None
+            invalid_chat_id = chat_id if chat_id in chat_ids else None
             valid = False
             break
         try:
             payload = json.loads(chat["chat"], object_pairs_hook=_reject_duplicate_json_keys if recover_missing_attachments else None) if isinstance(chat["chat"], str) else chat["chat"]
             node = payload["history"]["messages"][message_id]
         except (ValueError, TypeError, KeyError):
-            invalid_chat_id = chat_id if chat_id in chats else None
+            invalid_chat_id = chat_id if chat_id in chat_ids else None
             valid = False
             break
         if not isinstance(node, dict) or node.get("role") != "user" or (chat_id, message_id, file_id) in linked:
@@ -1904,7 +1907,8 @@ def _validate_chat_file_links(
             break
         linked.add((chat_id, message_id, file_id))
     if valid:
-        for chat_id, chat in chats.items():
+        for chat in connection.execute('SELECT id,user_id,chat FROM "chat"'):
+            chat_id = chat["id"]
             if chat_id in _excluded_chat_ids(report):
                 continue
             try:
@@ -1964,7 +1968,8 @@ def _validate_chat_file_links(
     if missing:
         for chat_id in sorted({item["chat_id"] for item in missing}):
             entries = [item for item in missing if item["chat_id"] == chat_id]
-            if not _validate_recovery_representations(connection, chats[chat_id], entries):
+            chat = connection.execute('SELECT id,user_id,chat FROM "chat" WHERE id=?', (chat_id,)).fetchone()
+            if not _validate_recovery_representations(connection, chat, entries):
                 _exclude_chat(report, chat_id, "private_chat_file_reference_invalid_or_ambiguous")
         missing = [item for item in missing if item["chat_id"] not in _excluded_chat_ids(report)]
         if missing:
@@ -3695,13 +3700,13 @@ def _insert_rows(
     overrides: dict[str, dict] | None = None,
     excluded_ids: set[str] | None = None,
 ) -> int:
-    source_rows = [
-        dict(row)
-        for row in source.execute(f'SELECT * FROM "{table}" ORDER BY id')
-        if row["id"] not in (excluded_ids or set())
-    ]
     target_columns = _columns(target, table)
-    for row in source_rows:
+    excluded = excluded_ids or set()
+    count = 0
+    for source_row in source.execute(f'SELECT * FROM "{table}" ORDER BY id'):
+        if source_row["id"] in excluded:
+            continue
+        row = dict(source_row)
         values = {}
         for dest, src in mapping.items():
             if dest in target_columns:
@@ -3713,7 +3718,8 @@ def _insert_rows(
         placeholders = ",".join("?" for _ in columns)
         quoted = ",".join('"' + col.replace('"', '""') + '"' for col in columns)
         target.execute(f'INSERT INTO "{table}" ({quoted}) VALUES ({placeholders})', [values[column] for column in columns])
-    return len(source_rows)
+        count += 1
+    return count
 
 
 def _folder_json_overrides(source: sqlite3.Connection) -> dict[str, dict]:
@@ -3780,21 +3786,24 @@ def _copy_domains(
         "created_at": "created_at", "updated_at": "updated_at",
     }, _folder_json_overrides(source))
     file_paths = {row["id"]: str(runtime_data_root / "uploads" / (row["id"] + "_" + row["filename"])) for row in upload_rows}
-    copied_chat = {}
-    for chat_id, values in (private_chat_overrides or {}).items():
-        payload = json.loads(values["chat"])
-        if map_chat_file_paths:
+    chat_overrides = private_chat_overrides or {}
+    if map_chat_file_paths:
+        for values in chat_overrides.values():
+            payload = json.loads(values["chat"])
+            changed = False
             for node in payload["history"]["messages"].values():
                 for descriptor in node.get("files", []) if isinstance(node.get("files", []), list) else []:
                     nested = descriptor.get("file") if isinstance(descriptor, dict) else None
                     if isinstance(nested, dict) and nested.get("id") in file_paths and "path" in nested:
                         nested["path"] = file_paths[nested["id"]]
-        copied_chat[chat_id] = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+                        changed = True
+            if changed:
+                values["chat"] = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     counts["chat"] = _insert_rows(source, target, "chat", {
         "id": "id", "user_id": "user_id", "title": "title", "share_id": "share_id", "archived": "archived",
         "created_at": "created_at", "updated_at": "updated_at", "chat": "chat", "pinned": "pinned",
         "meta": "meta", "folder_id": "folder_id",
-    }, {"chat": copied_chat or {chat_id: value["chat"] for chat_id, value in (private_chat_overrides or {}).items()},
+    }, {"chat": {chat_id: value["chat"] for chat_id, value in chat_overrides.items()},
         "meta": {chat_id: value["meta"] for chat_id, value in (private_chat_overrides or {}).items()},
         "share_id": {chat_id: value["share_id"] for chat_id, value in (private_chat_overrides or {}).items()},
         "folder_id": {chat_id: value["folder_id"] for chat_id, value in (private_chat_overrides or {}).items()}},
@@ -4097,11 +4106,24 @@ def convert(
         output_limit = 4 * report["metrics"]["input_bytes"] + MAX_DATABASE_BYTES
         report["metrics"]["output_bytes"] = output_bytes
         report["metrics"]["candidate_payload_bytes"] = output_bytes
-        report["metrics"]["provisional_output_limit_bytes"] = output_limit
-        report["metrics"]["within_provisional_output_limit"] = output_bytes <= output_limit
-        report["metrics"]["within_provisional_elapsed_limit"] = report["metrics"]["elapsed_seconds"] <= 30
-        report["metrics"]["within_provisional_peak_rss_limit"] = report["metrics"]["process_peak_rss_bytes"] <= 256 * 1024 * 1024
-        if not (report["metrics"]["within_provisional_output_limit"] and report["metrics"]["within_provisional_elapsed_limit"] and report["metrics"]["within_provisional_peak_rss_limit"]):
+        metrics = report["metrics"]
+        metrics["provisional_output_limit_bytes"] = output_limit
+        metrics["provisional_elapsed_limit_seconds"] = PROVISIONAL_CONVERSION_ELAPSED_SECONDS
+        metrics["provisional_peak_rss_limit_bytes"] = PROVISIONAL_CONVERSION_PEAK_RSS_BYTES
+        budget_checks = (
+            ("output_bytes", "provisional_output_limit_bytes", "within_provisional_output_limit"),
+            ("elapsed_seconds", "provisional_elapsed_limit_seconds", "within_provisional_elapsed_limit"),
+            ("process_peak_rss_bytes", "provisional_peak_rss_limit_bytes", "within_provisional_peak_rss_limit"),
+        )
+        exceeded = []
+        for measured, limit, within in budget_checks:
+            metrics[within] = metrics[measured] <= metrics[limit]
+            if not metrics[within]:
+                exceeded.append({"budget": measured, "measured": metrics[measured], "limit": metrics[limit]})
+        if exceeded:
+            report["exceeded_resource_budgets"] = exceeded
+            report["target_created"] = False
+            report["cutover_eligible"] = False
             raise MigrationError("resource_budget_exceeded", "conversion exceeded a provisional experiment resource limit", report)
         report_path = attempt / "report.json"
         report["target_dir"] = str(target)

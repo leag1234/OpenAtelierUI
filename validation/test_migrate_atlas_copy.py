@@ -312,6 +312,22 @@ class AtlasCopyCoordinatorTests(unittest.TestCase):
         self.assertEqual((Path(report['archive']['path']) / 'source.sqlite').read_bytes(), before)
         self.assertEqual(self.source.read_bytes(), before)
 
+    def test_conversion_resource_refusal_names_measured_budget(self):
+        before = self.source.read_bytes()
+        limit = coordinator.core.PROVISIONAL_CONVERSION_PEAK_RSS_BYTES
+        with patch.object(coordinator.core, "_resource_bytes", return_value=limit + 1):
+            report = self._run("convert", "rss-budget", allow_partial_copy=True)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["reason"], "resource_budget_exceeded")
+        self.assertEqual(report["exceeded_resource_budgets"], [
+            {"budget": "process_peak_rss_bytes", "measured": limit + 1, "limit": limit},
+        ])
+        self.assertEqual(report["metrics"]["provisional_peak_rss_limit_bytes"], limit)
+        self.assertFalse(report["target_created"])
+        self.assertFalse(report["cutover_eligible"])
+        self.assertFalse((self.root / "rss-budget-target").exists())
+        self.assertEqual(self.source.read_bytes(), before)
+
     def test_current_lineage_archives_valid_file_links_to_absent_chats(self):
         add_chat_file_link(self.source)
         with sqlite3.connect(self.source) as db:

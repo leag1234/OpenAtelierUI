@@ -391,6 +391,7 @@ def run(mode, source_db, uploads_root, template_path, workspace_dir, target_dir=
                 _verify_notes(app_db, notes_map)
                 _write_private(workspace / "private-notes-convert.json", note_report)
             _write_private(workspace / "core-convert.json", core_report)
+            summary["core_metrics"] = core_report["metrics"]
             summary.update(status="converted_copy_only", target_created=True,
                            target_database_sha256=core._digest(app_db))
             if core_report.get("blockers"):
