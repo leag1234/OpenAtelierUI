@@ -1585,6 +1585,56 @@ def _source_file_rows(connection: sqlite3.Connection, uploads_root: str | Path, 
     return resolved
 
 
+def _recover_current_chat_graph(chat: dict, payload: dict, normalized: dict) -> dict | None:
+    """Admit only a coherent selected continuation missing from the normalized rows."""
+    nodes = payload["history"]["messages"]
+    current = payload["history"].get("currentId")
+    missing = set(nodes) - set(normalized)
+    if not missing or not normalized or not set(normalized) < set(nodes) or current not in missing:
+        return None
+    path = []
+    cursor = current
+    while cursor is not None:
+        path.append(cursor)
+        cursor = nodes[cursor].get("parentId")
+    path.reverse()
+    first_missing = next((index for index, identity in enumerate(path) if identity in missing), len(path))
+    if first_missing == 0 or set(path[first_missing:]) != missing:
+        return None
+    column_current = chat.get("current_message_id")
+    if column_current is not None and column_current not in path[:first_missing]:
+        return None
+    flat_ids = _resolve_chat_preview_ids(payload, nodes, allow_derived=True)
+    if flat_ids != path:
+        return None
+    for identity, message in normalized.items():
+        node = nodes[identity]
+        try:
+            content = json.loads(message["content"], object_pairs_hook=_reject_duplicate_json_keys) if isinstance(message["content"], str) else message["content"]
+        except (ValueError, TypeError):
+            return None
+        if (message.get("user_id") != chat["user_id"] or message.get("role") != node.get("role")
+                or message.get("parent_id") != node.get("parentId") or content != node.get("content")):
+            return None
+    for identity in missing:
+        node = nodes[identity]
+        if (node.get("role") not in {"user", "assistant"} or not isinstance(node.get("content"), str)
+                or node.get("user_id") not in (None, chat["user_id"])
+                or node.get("files") not in (None, [])):
+            return None
+        profile = node.get("user")
+        if profile is not None and (not isinstance(profile, dict) or profile.get("id") not in (None, chat["user_id"])):
+            return None
+        # All recovered graph-only fields must be safely serializable and bounded.
+        try:
+            if len(json.dumps(node, ensure_ascii=False, allow_nan=False).encode("utf-8")) > MAX_MESSAGE_JSON_TOTAL_BYTES:
+                return None
+        except (ValueError, TypeError, UnicodeError, RecursionError):
+            return None
+    return {"chat_id": chat["id"], "recovered_message_count": len(missing),
+            "code": "chat_normalized_continuation_recovered", "selected_pointer_recovered": column_current != current}
+
+
 def _validate_chat(
     connection: sqlite3.Connection,
     report: dict,
@@ -1639,7 +1689,8 @@ def _validate_chat(
         empty_chat = current is None and not nodes
         if not empty_chat and (current is None or current not in nodes):
             _block(report, "invalid_selected_chat_branch", 1, fatal=True)
-        if not _is_empty(chat.get("current_message_id")) and chat.get("current_message_id") != current:
+        selected_mismatch = not _is_empty(chat.get("current_message_id")) and chat.get("current_message_id") != current
+        if selected_mismatch and not (current_lineage and allow_chat_quarantine and include_private_chat_metadata):
             if allow_chat_quarantine:
                 _exclude_chat(report, chat_id, "chat_selected_branch_mismatch")
                 continue
@@ -1687,7 +1738,22 @@ def _validate_chat(
             if node_id in normalized_ids:
                 _block(report, "duplicate_normalized_message", 1, fatal=True)
             normalized_ids[node_id] = message
-        if set(normalized_ids) != set(nodes):
+        recovered = None
+        if current_lineage and allow_chat_quarantine and include_private_chat_metadata and set(normalized_ids) != set(nodes):
+            try:
+                strict_payload = json.loads(chat["chat"], object_pairs_hook=_reject_duplicate_json_keys)
+            except (ValueError, TypeError, RecursionError):
+                strict_payload = None
+            if strict_payload is not None:
+                recovered = _recover_current_chat_graph(chat, strict_payload, normalized_ids)
+        if recovered is not None:
+            report.setdefault("recovered_chat_graphs", []).append(recovered)
+            _block(report, recovered["code"], recovered["recovered_message_count"],
+                   diagnostic={"chat_id": chat_id}, detail="Validated selected continuation preserved from chat history; lagging normalized rows retained in the exact source archive.")
+        elif selected_mismatch and allow_chat_quarantine:
+            _exclude_chat(report, chat_id, "chat_selected_branch_mismatch")
+            continue
+        elif set(normalized_ids) != set(nodes):
             mismatch_count = abs(len(normalized_ids) - len(nodes)) or 1
             if allow_chat_quarantine:
                 _exclude_chat(report, chat_id, "chat_message_set_mismatch", mismatch_count)
@@ -2294,6 +2360,7 @@ def _private_chat_metadata_overrides(
         if isinstance(row[0], str) and row[0] and isinstance(row[1], str) and row[1].strip():
             profiles[row[0]] = {"id": row[0], "name": row[1]}
     overrides: dict[str, dict[str, str]] = {}
+    recovered_chats = {item["chat_id"] for item in report.get("recovered_chat_graphs", [])}
     for chat in (dict(row) for row in connection.execute('SELECT * FROM "chat" ORDER BY id')):
         chat_id = chat.get("id")
         if chat_id in (excluded_chat_ids or set()):
@@ -2339,7 +2406,7 @@ def _private_chat_metadata_overrides(
             continue
         nodes = payload["history"]["messages"]
         normalized = [dict(row) for row in connection.execute('SELECT * FROM "chat_message" WHERE chat_id=? ORDER BY id', (chat_id,))]
-        if len(normalized) != len(nodes):
+        if len(normalized) != len(nodes) and chat_id not in recovered_chats:
             _block(report, "private_chat_metadata_author_set_mismatch", 1, fatal=True)
             continue
         by_node = {}
@@ -2357,7 +2424,7 @@ def _private_chat_metadata_overrides(
                 author_invalid = True
                 break
             by_node[node_id] = message
-        if author_invalid or set(by_node) != set(nodes):
+        if author_invalid or (set(by_node) != set(nodes) and chat_id not in recovered_chats):
             _block(report, "private_chat_metadata_unknown_or_mixed_author", 1, fatal=True)
             continue
         unsupported = False
@@ -2368,8 +2435,8 @@ def _private_chat_metadata_overrides(
         if unsupported:
             continue
         for node_id, node in nodes.items():
-            message = by_node[node_id]
-            if message.get("role") != node.get("role"):
+            message = by_node.get(node_id, {})
+            if message and message.get("role") != node.get("role"):
                 _block(report, "private_chat_metadata_role_mismatch", 1, fatal=True)
                 author_invalid = True
                 break
@@ -2387,6 +2454,18 @@ def _private_chat_metadata_overrides(
                 _block(report, "private_chat_metadata_invalid_graph_done", 1, fatal=True)
                 author_invalid = True
                 break
+            if not message:
+                for field in MESSAGE_GRAPH_FIELDS.intersection(node):
+                    if not _valid_message_graph_field(field, node[field]):
+                        _block(report, "private_chat_metadata_invalid_graph_" + field, 1, fatal=True)
+                        author_invalid = True
+                        break
+                for field, graph_field in MESSAGE_JSON_FIELDS.items():
+                    if graph_field in node and _bounded_message_json(node[graph_field], field, report) is None:
+                        author_invalid = True
+                        break
+                if author_invalid:
+                    break
             for field in MESSAGE_GRAPH_FIELDS.intersection(message):
                 value = message[field]
                 if value is None:
@@ -3633,6 +3712,9 @@ def _inspect_source(
             finally:
                 target_template.close()
 
+        if report.get("recovered_chat_graphs"):
+            excluded = _excluded_chat_ids(report)
+            report["recovered_chat_graphs"] = [item for item in report["recovered_chat_graphs"] if item["chat_id"] not in excluded]
         _validate_source_foreign_keys(connection, report, archive_unsupported_domains=archive_unsupported_domains)
         for table in COPYABLE_TABLES & set(tables):
             if "id" not in _columns(connection, table):

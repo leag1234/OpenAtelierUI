@@ -358,6 +358,7 @@ def run(mode, source_db, uploads_root, template_path, workspace_dir, target_dir=
                 if isinstance(item, dict) and isinstance(item.get("chat_id"), str)
             }),
             "excluded_chats": core_report.get("excluded_chats", []),
+            "recovered_chat_graphs": core_report.get("recovered_chat_graphs", []),
             "omitted_attachments": core_report.get("omitted_attachments", []),
             "omitted_attachment_count": len(core_report.get("omitted_attachments", [])),
             "archived_orphan_chat_file_links": core_report.get("archived_orphan_chat_file_links", []),

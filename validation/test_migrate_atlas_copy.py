@@ -349,6 +349,43 @@ class AtlasCopyCoordinatorTests(unittest.TestCase):
                 db.execute('UPDATE "group" SET permissions=?', (malformed,))
             self.assertFalse(self._run('preview', f'group-invalid-{i}')['ok'])
 
+    def test_current_lineage_recovers_only_coherent_selected_continuation(self):
+        with sqlite3.connect(self.source) as db:
+            db.execute('UPDATE alembic_version SET version_num=?', (coordinator.core.V0133_ALEMBIC_HEAD,))
+            for chat_id, pointer in (("lagged-a", "b"), ("lagged-b", None), ("conflict", "b"), ("foreign", "b"), ("attachment", "b")):
+                add_chat_copy(db, chat_id)
+                payload = json.loads(db.execute('SELECT chat FROM chat WHERE id=?', (chat_id,)).fetchone()[0])
+                nodes = payload['history']['messages']
+                nodes['b']['childrenIds'] = ['next-q']
+                nodes['next-q'] = {'id':'next-q','parentId':'b','childrenIds':['next-a'],'role':'user','content':'Continue'}
+                nodes['next-a'] = {'id':'next-a','parentId':'next-q','childrenIds':[],'role':'assistant','content':'Continuation'}
+                payload['history']['currentId'] = 'next-a'
+                payload['messages'] = [nodes[x] for x in ('q','b','next-q','next-a')]
+                if chat_id == 'conflict':
+                    db.execute('UPDATE chat_message SET content=? WHERE id=?', (json.dumps('Different answer'), chat_id+'-b'))
+                if chat_id == 'foreign':
+                    nodes['next-q']['user_id'] = 'foreign-owner'
+                if chat_id == 'attachment':
+                    nodes['next-q']['files'] = [{'id':'unknown'}]
+                db.execute('UPDATE chat SET chat=?,current_message_id=? WHERE id=?', (json.dumps(payload), pointer, chat_id))
+        before = self.source.read_bytes()
+        report = self._run('preview','lagged-preview')
+        self.assertTrue(report['ok'], report)
+        self.assertEqual({x['chat_id'] for x in report['recovered_chat_graphs']}, {'lagged-a','lagged-b'})
+        self.assertEqual({x['chat_id'] for x in report['excluded_chats']}, {'conflict','foreign','attachment'})
+        result = self._run('convert','lagged-convert',allow_partial_copy=True)
+        self.assertTrue(result['ok'],result)
+        self.assertEqual(result['recovered_chat_graphs'],report['recovered_chat_graphs'])
+        with sqlite3.connect(self.root/'lagged-convert-target/webui.db') as d:
+            for chat_id in ('lagged-a','lagged-b'):
+                payload=json.loads(d.execute('SELECT chat FROM chat WHERE id=?',(chat_id,)).fetchone()[0])
+                self.assertEqual(payload['history']['currentId'],'next-a')
+                self.assertEqual(len(payload['history']['messages']),5)
+                self.assertEqual(payload['history']['messages']['next-a']['content'],'Continuation')
+                self.assertEqual(payload['history']['messages']['next-q']['user_id'],'u1')
+            self.assertEqual(d.execute('PRAGMA foreign_key_check').fetchall(),[])
+        self.assertEqual(self.source.read_bytes(),before)
+
     def test_conversion_resource_refusal_names_measured_budget(self):
         before = self.source.read_bytes()
         limit = coordinator.core.PROVISIONAL_CONVERSION_PEAK_RSS_BYTES
