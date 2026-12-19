@@ -304,6 +304,8 @@ def _user_timezone_settings_overrides(
     reset_count = 0
     conflict_count = 0
     settings_reset_count = 0
+    empty_settings_normalized_count = 0
+    current_lineage = _source_head(connection) == V0133_ALEMBIC_HEAD
     for row in connection.execute('SELECT id,settings,timezone FROM "user" ORDER BY id'):
         timezone = row["timezone"]
         has_timezone = not _is_empty(timezone)
@@ -349,6 +351,12 @@ def _user_timezone_settings_overrides(
         except (TypeError, ValueError, UnicodeError):
             settings = None
             settings_reason = "invalid_json"
+        # A fresh v0.13.3 account stores JSON null for unset preferences.
+        # Normalize this observed empty representation without reporting data loss.
+        if current_lineage and settings is None and settings_reason is None:
+            settings = {}
+            empty_settings_normalized_count += 1
+            overrides[row["id"]] = "{}"
         if settings_reason is None and not isinstance(settings, dict):
             settings_reason = "non_object_root"
         conflict = (
@@ -451,12 +459,14 @@ def _user_timezone_settings_overrides(
             "target_representation": "user.settings.timezone",
             "source_column_retained_in_archive": True,
         }
-    if report is not None and settings_reset_count:
+    if report is not None and (settings_reset_count or empty_settings_normalized_count):
         report["user_settings"] = {
             "reset_to_defaults_count": settings_reset_count,
             "source_payload_retained_in_archive": True,
             "diagnostics_include_values": False,
         }
+        if empty_settings_normalized_count:
+            report["user_settings"]["empty_settings_normalized_count"] = empty_settings_normalized_count
     return overrides
 
 
@@ -1312,6 +1322,7 @@ def _validate_source_foreign_keys(connection: sqlite3.Connection, report: dict, 
     blocker_codes = {item["code"] for item in report["blockers"] if not item["fatal"]}
     excluded = _excluded_chat_ids(report)
     omitted_links = {item["link_id"] for item in report.get("omitted_attachments", []) if item["link_id"] is not None}
+    orphan_links = {item["link_id"] for item in report.get("archived_orphan_chat_file_links", [])}
     counts = {}
     for table, rowid, parent, constraint in connection.execute("PRAGMA foreign_key_check"):
         archived = archive_unsupported_domains and (
@@ -1321,12 +1332,14 @@ def _validate_source_foreign_keys(connection: sqlite3.Connection, report: dict, 
             if "chat_id" in _columns(connection, table):
                 row = connection.execute(f'SELECT chat_id FROM "{table}" WHERE rowid=?', (rowid,)).fetchone()
                 archived = row is not None and row[0] in excluded
-            if table == "chat_file" and parent == "file" and omitted_links:
-                fk = [entry for entry in connection.execute('PRAGMA foreign_key_list("chat_file")')
-                      if entry[0] == constraint]
-                if len(fk) == 1 and fk[0][3:5] == ("file_id", "id"):
-                    link = connection.execute('SELECT id FROM "chat_file" WHERE rowid=?', (rowid,)).fetchone()
-                    archived = archived or (link is not None and link[0] in omitted_links)
+            if table == "chat_file":
+                allowed_links = omitted_links if parent == "file" else orphan_links if parent == "chat" else set()
+                if allowed_links:
+                    fk = [entry for entry in connection.execute('PRAGMA foreign_key_list("chat_file")')
+                          if entry[0] == constraint]
+                    if len(fk) == 1 and fk[0][3:5] == (parent + "_id", "id"):
+                        link = connection.execute('SELECT id FROM "chat_file" WHERE rowid=?', (rowid,)).fetchone()
+                        archived = archived or (link is not None and link[0] in allowed_links)
         key = (table, parent, constraint, archived)
         counts[key] = counts.get(key, 0) + 1
     for (table, parent, constraint, archived), count in sorted(counts.items()):
@@ -1805,6 +1818,7 @@ def _validate_chat_file_links(
     known_files = set(upload_by_id)
     missing = []
     embedded = []
+    orphans = []
     current_lineage = _source_head(connection) == V0133_ALEMBIC_HEAD
     upload_names = (set(p.name.casefold() for p in uploads_root.iterdir())
                     if recover_missing_attachments and uploads_root is not None else set())
@@ -1814,7 +1828,8 @@ def _validate_chat_file_links(
             continue
         if (not _safe_chat_file_id(link_id) or not _safe_chat_file_id(owner)
                 or not _safe_chat_file_id(chat_id) or not _safe_chat_file_id(file_id)
-                or not _safe_chat_file_id(message_id)
+                or (not _safe_chat_file_id(message_id) and not (
+                    current_lineage and allow_chat_quarantine and chat_id not in chats and message_id is None))
                 or link_id in link_ids or type(row["created_at"]) is not int or row["created_at"] < 0
                 or type(row["updated_at"]) is not int or row["updated_at"] < 0):
             invalid_chat_id = chat_id if chat_id in chats else None
@@ -1822,6 +1837,13 @@ def _validate_chat_file_links(
             break
         link_ids.add(link_id)
         chat, file_row = chats.get(chat_id), files.get(file_id)
+        if (current_lineage and allow_chat_quarantine and chat is None
+                and file_row is not None and file_row["user_id"] == owner and file_id in known_files):
+            # This relationship cannot become active: the parent conversation
+            # is absent, the valid file remains independently imported.
+            orphans.append({"link_id": link_id, "chat_id": chat_id, "file_id": file_id,
+                            "code": "orphan_chat_file_archived_only"})
+            continue
         if (not isinstance(owner, str) or not chat or chat["user_id"] != owner
                 or (file_row is None and not recover_missing_attachments)
                 or (file_row is not None and (file_id not in known_files or file_row["user_id"] != owner))
@@ -1949,7 +1971,11 @@ def _validate_chat_file_links(
             report["omitted_attachments"] = missing
             _block(report, "missing_attachment_omitted", len(missing),
                    detail="Unavailable attachments omitted from the copied conversation; original records retained in the exact archive.")
-    omitted_link_ids = {item["link_id"] for item in missing}
+    if orphans:
+        report["archived_orphan_chat_file_links"] = orphans
+        _block(report, "orphan_chat_file_archived_only", len(orphans),
+               detail="Source links to absent chats are retained only in the exact source archive; validated files remain imported.")
+    omitted_link_ids = {item["link_id"] for item in missing} | {item["link_id"] for item in orphans}
     valid_links = [row for row in links if row["chat_id"] not in _excluded_chat_ids(report)
                    and row["id"] not in omitted_link_ids]
     embedded = [item for item in embedded if item["chat_id"] not in _excluded_chat_ids(report)]

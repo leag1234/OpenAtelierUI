@@ -312,6 +312,44 @@ class AtlasCopyCoordinatorTests(unittest.TestCase):
         self.assertEqual((Path(report['archive']['path']) / 'source.sqlite').read_bytes(), before)
         self.assertEqual(self.source.read_bytes(), before)
 
+    def test_current_lineage_archives_valid_file_links_to_absent_chats(self):
+        add_chat_file_link(self.source)
+        with sqlite3.connect(self.source) as db:
+            db.execute('UPDATE alembic_version SET version_num=?', (coordinator.core.V0133_ALEMBIC_HEAD,))
+            db.execute('ALTER TABLE user ADD COLUMN timezone TEXT')
+            db.execute("UPDATE user SET settings='null'")
+            db.execute('CREATE UNIQUE INDEX chat_pk_fixture ON chat(id)')
+            db.execute('CREATE UNIQUE INDEX file_pk_fixture ON file(id)')
+            db.execute('ALTER TABLE chat_file RENAME TO previous_chat_file')
+            db.execute('CREATE TABLE chat_file(id TEXT PRIMARY KEY,user_id TEXT NOT NULL,chat_id TEXT NOT NULL REFERENCES chat(id),file_id TEXT NOT NULL REFERENCES file(id),message_id TEXT,created_at BIGINT NOT NULL,updated_at BIGINT NOT NULL)')
+            db.execute('INSERT INTO chat_file SELECT * FROM previous_chat_file')
+            db.execute('DROP TABLE previous_chat_file')
+            for i in range(2):
+                db.execute('INSERT INTO chat_file VALUES(?,?,?,?,?,?,?)', (f'orphan-{i}', 'u1', f'absent-{i}', 'f1', 'missing' if i == 0 else None, 10, 11))
+            self.assertEqual(len(db.execute('PRAGMA foreign_key_check').fetchall()), 2)
+        before = self.source.read_bytes()
+        report = self._run('preview', 'orphan-preview', recover_missing_attachments=True)
+        self.assertTrue(report['ok'], report)
+        self.assertEqual(report['archived_orphan_chat_file_link_count'], 2)
+        self.assertEqual(report['excluded_chats'], [])
+        result = self._run('convert', 'orphan-convert', allow_partial_copy=True, recover_missing_attachments=True)
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(result['archived_orphan_chat_file_links'], report['archived_orphan_chat_file_links'])
+        receipt = json.loads((self.root/'orphan-convert-workspace/core-convert.json').read_text())
+        self.assertEqual(receipt['user_settings']['reset_to_defaults_count'], 0)
+        self.assertEqual(receipt['user_settings']['empty_settings_normalized_count'], 1)
+        self.assertTrue(receipt['user_settings']['target_readback_exact'])
+        with sqlite3.connect(self.root/'orphan-convert-target/webui.db') as db:
+            self.assertEqual(db.execute('SELECT id FROM chat').fetchall(), [('c1',)])
+            self.assertEqual(db.execute('SELECT id FROM file').fetchall(), [('f1',)])
+            self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(), [])
+        self.assertEqual((Path(receipt['archive']['path'])/'source.sqlite').read_bytes(), before)
+        self.assertEqual(self.source.read_bytes(), before)
+        with sqlite3.connect(self.source) as db:
+            db.execute("UPDATE chat_file SET user_id='foreign' WHERE id='orphan-0'")
+        rejected = self._run('preview', 'foreign-orphan', recover_missing_attachments=True)
+        self.assertFalse(rejected['ok'])
+
     def test_explicit_missing_attachment_recovery_preserves_graph_and_valid_files(self):
         with sqlite3.connect(self.source) as db:
             add_chat_copy(db, "c2")

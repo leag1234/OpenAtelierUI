@@ -360,6 +360,8 @@ def run(mode, source_db, uploads_root, template_path, workspace_dir, target_dir=
             "excluded_chats": core_report.get("excluded_chats", []),
             "omitted_attachments": core_report.get("omitted_attachments", []),
             "omitted_attachment_count": len(core_report.get("omitted_attachments", [])),
+            "archived_orphan_chat_file_links": core_report.get("archived_orphan_chat_file_links", []),
+            "archived_orphan_chat_file_link_count": len(core_report.get("archived_orphan_chat_file_links", [])),
             "target_created": False,
             "database_bytes": database_bytes, "upload_bytes": upload_bytes,
             "input_bytes": database_bytes + upload_bytes,
