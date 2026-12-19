@@ -364,6 +364,37 @@ class ImporterTests(unittest.TestCase):
         rejected = preview(self.source, self.uploads, self.template, include_private_chat_metadata=True, archive_unsupported_domains=True)
         self.assertEqual(rejected['excluded_chats'][0]['chat_id'], 'c1')
 
+    def test_current_lineage_missing_joinless_attachment_recovery(self):
+        add_chat_file_link(self.source)
+        with sqlite3.connect(self.source) as db:
+            db.execute('UPDATE alembic_version SET version_num=?', (importer.V0133_ALEMBIC_HEAD,))
+            db.execute('DELETE FROM chat_file')
+            db.execute('DELETE FROM file')
+            payload = json.loads(db.execute("SELECT chat FROM chat WHERE id='c1'").fetchone()[0])
+            files = payload['history']['messages']['q']['files']
+            payload['files'] = files
+            db.execute("UPDATE chat SET chat=? WHERE id='c1'", (json.dumps(payload),))
+            db.execute("UPDATE chat_message SET files=? WHERE id='c1-q'", (json.dumps(files),))
+        (self.uploads/'f1_synthetic.html').unlink()
+        opts = {'include_private_chat_metadata': True, 'archive_unsupported_domains': True}
+        self.assertEqual(preview(self.source, self.uploads, self.template, **opts)['excluded_chats'][0]['chat_id'], 'c1')
+        target = self.root/'joinless-recovery'
+        result = convert(self.source, self.uploads, self.template, target, recover_missing_attachments=True, **opts)
+        self.assertEqual(result['excluded_chats'], [])
+        self.assertEqual(result['omitted_attachments'][0]['link_id'], None)
+        self.assertEqual(result['omitted_attachments'][0]['filename'], 'synthetic.html')
+        with sqlite3.connect(target/'webui.db') as db:
+            chat, meta = map(json.loads, db.execute('SELECT chat,meta FROM chat').fetchone())
+            self.assertEqual(len(chat['history']['messages']), 3)
+            self.assertEqual(chat['files'], [])
+            self.assertEqual(meta['_oa_missing_attachments']['filenames'], ['synthetic.html'])
+        with sqlite3.connect(self.source) as db:
+            files[0]['file']['user_id'] = 'another-owner'
+            db.execute("UPDATE chat_message SET files=? WHERE id='c1-q'", (json.dumps(files),))
+        refused = preview(self.source,self.uploads,self.template,recover_missing_attachments=True,**opts)
+        self.assertEqual(refused['excluded_chats'][0]['chat_id'], 'c1')
+        self.assertEqual(refused.get('omitted_attachments', []), [])
+
     def test_eligible_preview_is_read_only_and_reports_known_schema(self):
         hashes = digest(self.source), digest(self.template)
         report = preview(self.source, self.uploads, self.template)

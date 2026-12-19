@@ -1311,7 +1311,7 @@ def _validate_source_foreign_keys(connection: sqlite3.Connection, report: dict, 
     }
     blocker_codes = {item["code"] for item in report["blockers"] if not item["fatal"]}
     excluded = _excluded_chat_ids(report)
-    omitted_links = {item["link_id"] for item in report.get("omitted_attachments", [])}
+    omitted_links = {item["link_id"] for item in report.get("omitted_attachments", []) if item["link_id"] is not None}
     counts = {}
     for table, rowid, parent, constraint in connection.execute("PRAGMA foreign_key_check"):
         archived = archive_unsupported_domains and (
@@ -1909,6 +1909,16 @@ def _validate_chat_file_links(
                             linked.add((chat_id, message_id, file_id))
                             embedded.append({"chat_id": chat_id, "message_id": message_id, "file_id": file_id})
                             continue
+                        if (current_lineage and recover_missing_attachments and file_id not in files
+                                and _validate_current_embedded_attachment(connection, chat, message_id,
+                                                                          descriptor, None, None,
+                                                                          allow_absent=True)
+                                and _provably_absent_attachment(descriptor, file_id, upload_names, links, chat["user_id"])):
+                            linked.add((chat_id, message_id, file_id))
+                            missing.append({"chat_id": chat_id, "message_id": message_id, "file_id": file_id,
+                                            "link_id": None, "filename": nested["filename"],
+                                            "code": "missing_attachment_omitted"})
+                            continue
                         invalid_chat_id = chat_id
                         valid = False
                         break
@@ -1957,20 +1967,24 @@ def _validate_chat_file_links(
                    detail="validated file references remain embedded in copied private chat graphs; source join-row identifiers and timestamps remain archive-only")
 
 
-def _validate_current_embedded_attachment(connection, chat, message_id, descriptor, file_row, upload) -> bool:
+def _validate_current_embedded_attachment(connection, chat, message_id, descriptor, file_row, upload, *, allow_absent=False) -> bool:
     """Accept only independently matched same-owner v0.13.3 embedded file records."""
-    if file_row is None or upload is None or not _safe_chat_file_id(message_id):
+    if not _safe_chat_file_id(message_id) or (not allow_absent and (file_row is None or upload is None)):
         return False
     try:
         nested = descriptor["file"]
-        file_id = file_row["id"]
-        if (descriptor.get("type") != "file" or _attachment_identity(descriptor) != (file_id, file_id)
-                or nested.get("user_id") != chat["user_id"] or file_row["user_id"] != chat["user_id"]
-                or nested.get("filename") != file_row["filename"]
-                or descriptor.get("name", file_row["filename"]) != file_row["filename"]
-                or any(value is not None and value != upload["sha256"] for value in (nested.get("hash"), file_row["hash"]))
-                or (nested.get("path") is not None and nested["path"] != file_row["path"])):
+        file_id = nested.get("id")
+        if (descriptor.get("type") != "file" or not _safe_chat_file_id(file_id)
+                or _attachment_identity(descriptor) != (file_id, file_id)
+                or nested.get("user_id") != chat["user_id"]):
             return False
+        if not allow_absent:
+            if (file_id != file_row["id"] or file_row["user_id"] != chat["user_id"]
+                    or nested.get("filename") != file_row["filename"]
+                    or descriptor.get("name", file_row["filename"]) != file_row["filename"]
+                    or any(value is not None and value != upload["sha256"] for value in (nested.get("hash"), file_row["hash"]))
+                    or (nested.get("path") is not None and nested["path"] != file_row["path"])):
+                return False
         payload = json.loads(chat["chat"], object_pairs_hook=_reject_duplicate_json_keys)
         node = payload["history"]["messages"][message_id]
         if node.get("role") != "user" or sum(_attachment_identity(item)[0] == file_id for item in node.get("files", [])) != 1:
