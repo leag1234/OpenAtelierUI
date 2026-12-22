@@ -118,6 +118,14 @@
 		editor.commands.setContent(content);
 	};
 
+	// Committed browser edits can precede the editor's mutation notification.
+	// Reconcile through ProseMirror so formatting and selection remain intact.
+	export const readCommittedValue = () => {
+		if (editor?.view.composing) return undefined;
+		if (editor) editor.view.domObserver.flush();
+		return value;
+	};
+
 	const selectTemplate = () => {
 		if (value !== '') {
 			// After updating the state, try to find and select the next template
@@ -248,6 +256,10 @@
 						oncompositionend(event);
 						return false;
 					},
+					blur: (view, event) => {
+						eventDispatch('blur', { event });
+						return false;
+					},
 					focus: (view, event) => {
 						eventDispatch('focus', { event });
 						return false;
@@ -258,6 +270,8 @@
 					},
 					keydown: (view, event) => {
 						if (messageInput) {
+							if (event.isComposing || event.keyCode === 229 || view.composing) return false;
+							if (event.key === 'Enter' || event.key === 'Tab') readCommittedValue();
 							// Handle Tab Key
 							if (event.key === 'Tab') {
 								const handled = selectNextTemplate(view.state, view.dispatch);

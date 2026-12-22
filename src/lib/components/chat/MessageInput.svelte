@@ -130,6 +130,24 @@
 	let chatInputContainerElement;
 	let chatInputElement;
 
+	const readCommittedDraft = () => {
+		if ($settings?.richTextInput ?? true) {
+			if (chatInputElement) {
+				const committed = chatInputElement.readCommittedValue();
+				if (committed === undefined) return false;
+				prompt = committed;
+			}
+		} else if (chatInputElement) {
+			prompt = chatInputElement.value;
+		}
+		return true;
+	};
+
+	const submitCommittedDraft = () => {
+		if (isComposing || !readCommittedDraft()) return;
+		if (prompt !== '' || files.length > 0) dispatch('submit', prompt);
+	};
+
 	let filesInputElement;
 	let commandsElement;
 
@@ -549,10 +567,7 @@
 					{#if !recording}
 						<form
 							class={v0113Compatibility ? 'w-full flex flex-col items-stretch gap-1.5' : 'w-full flex flex-col gap-1.5'}
-							on:submit|preventDefault={() => {
-								// check if selectedModels support image input
-								dispatch('submit', prompt);
-							}}
+							on:submit|preventDefault={submitCommittedDraft}
 						>
 							{#if !v0113Compatibility}
 								<button type="button" class="hidden" id="generate-message-pair-button" aria-label={$i18n.t('Generate message pair')}></button>
@@ -714,8 +729,11 @@
 												}}
 												oncompositionstart={() => (isComposing = true)}
 												oncompositionend={() => (isComposing = false)}
+												on:blur={() => (isComposing = false)}
 												on:keydown={async (e) => {
 													e = e.detail.event;
+													if (isComposing || e.isComposing || e.keyCode === 229) return;
+													if (!readCommittedDraft()) return;
 
 													const isCtrlPressed = e.ctrlKey || e.metaKey; // metaKey is for Cmd key on Mac
 													const commandsContainerElement =
@@ -729,6 +747,7 @@
 													if (isCtrlPressed && e.key === 'Enter' && e.shiftKey) {
 														e.preventDefault();
 														createMessagePair(prompt);
+														return;
 													}
 
 													// Check if Ctrl + R is pressed
@@ -896,8 +915,15 @@
 											placeholder={placeholder ? placeholder : $i18n.t('Send a Message')}
 											bind:value={prompt}
 											on:compositionstart={() => (isComposing = true)}
-											on:compositionend={() => (isComposing = false)}
+											on:compositionend={(e) => {
+													isComposing = false;
+													prompt = e.currentTarget.value;
+												}}
+												on:blur={() => (isComposing = false)}
+												on:change={(e) => (prompt = e.currentTarget.value)}
 											on:keydown={async (e) => {
+													if (isComposing || e.isComposing || e.keyCode === 229) return;
+													prompt = e.currentTarget.value;
 												const isCtrlPressed = e.ctrlKey || e.metaKey; // metaKey is for Cmd key on Mac
 
 												const commandsContainerElement =
@@ -911,6 +937,7 @@
 												if (isCtrlPressed && e.key === 'Enter' && e.shiftKey) {
 													e.preventDefault();
 													createMessagePair(prompt);
+														return;
 												}
 
 												// Check if Ctrl + R is pressed
